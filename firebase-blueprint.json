@@ -1,0 +1,534 @@
+{
+  "entities": {
+    "Task": {
+      "title": "Task",
+      "description": "Công việc cần theo dõi tiến độ, thời hạn, ghi chú và tệp đính kèm trong phân hệ Task Pro.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "shortDescription": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "linkUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in_progress", "completed"],
+          "maxLength": 64
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 32
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "detailedNotes": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Danh sách tệp đính kèm tối đa 10 tệp."
+        },
+        "syncToCalendar": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "userId", "title", "status", "updatedAt"]
+    },
+    "OfficialDocument": {
+      "title": "OfficialDocument",
+      "description": "Văn bản đi hoặc văn bản đến được số hóa và lưu trữ theo năm.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "documentType": {
+          "type": "string",
+          "enum": ["đi", "đến"],
+          "maxLength": 64
+        },
+        "docNumber": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "releaseDate": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "year": {
+          "type": "number"
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Danh sách tệp đính kèm tối đa 20 tệp."
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": ["id", "userId", "documentType", "summary", "updatedAt"]
+    },
+    "UserActivity": {
+      "title": "UserActivity",
+      "description": "Nhật ký hoạt động của người dùng trong MY WORK.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "module": {
+          "type": "string",
+          "enum": ["calendar_vn", "calendar_khmer", "task", "document", "official_document", "system", "auth"],
+          "maxLength": 64
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "timestamp": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "userId", "action", "module"]
+    },
+    "KpiAccount": {
+      "title": "KpiAccount",
+      "description": "Tài khoản phân quyền Admin (Hiệu trưởng) và User (Cán bộ/Giáo viên) theo Gmail.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 254,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "position": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "department": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "schoolName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "user"],
+          "maxLength": 16
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "tenantAdminEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "userUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdByEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "lastLoginAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "email", "fullName", "role", "isActive", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "KpiAssignment": {
+      "title": "KpiAssignment",
+      "description": "Đầu việc Hiệu trưởng giao cho cán bộ/giáo viên kèm báo cáo tiến độ và kết quả duyệt KPI.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "batchTotal": {
+          "type": "number"
+        },
+        "tenantAdminEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 16
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "linkUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "attachments": {
+          "type": "array",
+          "description": "Danh sách file đính kèm giao việc (tối đa 20 file)."
+        },
+        "adminEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "adminName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "assigneeEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "assigneeName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "assigneeDepartment": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["assigned", "accepted", "submitted", "rejected", "approved"],
+          "maxLength": 32
+        },
+        "acceptedAt": {
+          "type": "number"
+        },
+        "latestReport": {
+          "type": "object"
+        },
+        "latestReview": {
+          "type": "object"
+        },
+        "rejectionCount": {
+          "type": "number"
+        },
+        "history": {
+          "type": "array"
+        },
+        "periodMonth": {
+          "type": "number"
+        },
+        "periodQuarter": {
+          "type": "number"
+        },
+        "periodYear": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "priority",
+        "startDate",
+        "dueDate",
+        "attachments",
+        "adminEmail",
+        "adminName",
+        "assigneeEmail",
+        "assigneeName",
+        "status",
+        "rejectionCount",
+        "history",
+        "periodMonth",
+        "periodQuarter",
+        "periodYear",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "KpiNotification": {
+      "title": "KpiNotification",
+      "description": "Thông báo pop-up đích danh giữa Hiệu trưởng và cán bộ/giáo viên được giao việc.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "senderEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "tenantAdminEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "assignmentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "assignmentTitle": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "type": {
+          "type": "string",
+          "enum": ["new_assignment", "user_accepted", "user_submitted", "admin_rejected", "admin_approved"],
+          "maxLength": 32
+        },
+        "message": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["low", "medium", "high"],
+          "maxLength": 16
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "attachmentCount": {
+          "type": "number"
+        },
+        "rejectionReason": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "kpiScore": {
+          "type": "number"
+        },
+        "isRead": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "recipientEmail",
+        "senderEmail",
+        "senderName",
+        "assignmentId",
+        "assignmentTitle",
+        "type",
+        "message",
+        "isRead",
+        "createdAt"
+      ]
+    },
+    "RevokedAccount": {
+      "title": "RevokedAccount",
+      "description": "Danh sách tài khoản Admin (Hiệu trưởng) đã bị Chủ sở hữu khóa hoặc xóa vĩnh viễn kèm thống kê số bản ghi đã xóa sạch.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 254,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "schoolName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "action": {
+          "type": "string",
+          "enum": ["locked", "deleted"],
+          "maxLength": 16
+        },
+        "revokedBySystemAdmin": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "revokedAt": {
+          "type": "number"
+        },
+        "purgedSummary": {
+          "type": "object"
+        }
+      },
+      "required": ["id", "email", "fullName", "action", "revokedBySystemAdmin", "revokedAt"]
+    }
+  },
+  "firestore": {
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Lưu trữ công việc riêng tư của từng người dùng."
+    },
+    "/official_documents/{docId}": {
+      "schema": { "$ref": "#/entities/OfficialDocument" },
+      "description": "Lưu trữ văn bản đi và đến riêng tư của từng người dùng."
+    },
+    "/user_activities/{activityId}": {
+      "schema": { "$ref": "#/entities/UserActivity" },
+      "description": "Lưu trữ nhật ký hoạt động riêng tư của từng người dùng."
+    },
+    "/kpi_accounts/{emailId}": {
+      "schema": { "$ref": "#/entities/KpiAccount" },
+      "description": "Danh sách tài khoản được cấp quyền tham gia phân hệ Tiến độ công việc & KPI."
+    },
+    "/kpi_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/KpiAssignment" },
+      "description": "Công việc Hiệu trưởng giao, cô lập tuyệt đối theo tenantAdminEmail và assigneeEmail."
+    },
+    "/kpi_notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/KpiNotification" },
+      "description": "Thông báo pop-up đích danh, chỉ recipientEmail được đọc và đánh dấu đã đọc."
+    },
+    "/revoked_admins/{emailId}": {
+      "schema": { "$ref": "#/entities/RevokedAccount" },
+      "description": "Danh sách tài khoản Admin đã bị khóa/xóa vĩnh viễn bởi Chủ sở hữu hệ thống."
+    }
+  }
+}

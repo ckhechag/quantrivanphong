@@ -1,0 +1,15 @@
+node_modules/
+build/*
+!build/logo-source.*
+!build/icon.ico
+!build/icon.png
+!build/tray-icon.png
+dist/
+dist-electron/
+release/
+ota-dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example

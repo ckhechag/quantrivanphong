@@ -1,0 +1,8 @@
+{
+  "name": "QUẢN TRỊ VĂN PHÒNG",
+  "description": "Phần mềm MY WORK tích hợp 4 phân hệ: Lịch Việt (Âm - Dương UTC+7), Lịch Khmer (Chankitek), Quản lý công việc Task Pro và Quản lý văn bản đi \u0026 đến đồng bộ Firebase, Google Drive và Google Lịch.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,671 @@
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithCredential,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  query,
+  where,
+  limit,
+  getDocFromServer,
+} from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
+import { OfficialDocument, Task, User, UserActivity } from '../types';
+import { generateId, getVietnamTimestampString, sortOfficialDocuments, sortTasksByStatusAndDate } from '../utils/dateUtils';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+// Resolve Firebase config: prefer build-time VITE_FIREBASE_* (GitHub Secrets / .env),
+// falling back cleanly to the provisioned firebase-applet-config.json.
+const fallbackConfig = firebaseConfig as {
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+  appId?: string;
+  firestoreDatabaseId?: string;
+};
+
+const envStr = (value: unknown): string =>
+  typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
+
+const envProjectId = envStr(import.meta.env.VITE_FIREBASE_PROJECT_ID);
+const envDatabaseId = envStr(import.meta.env.VITE_FIREBASE_DATABASE_ID);
+const usingDifferentProject = Boolean(
+  envProjectId && fallbackConfig.projectId && envProjectId !== fallbackConfig.projectId
+);
+
+const resolvedFirebaseConfig = {
+  apiKey: envStr(import.meta.env.VITE_FIREBASE_API_KEY) || fallbackConfig.apiKey || '',
+  authDomain: envStr(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || fallbackConfig.authDomain || '',
+  projectId: envProjectId || fallbackConfig.projectId || '',
+  storageBucket:
+    envStr(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET) || fallbackConfig.storageBucket || '',
+  messagingSenderId:
+    envStr(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
+    fallbackConfig.messagingSenderId ||
+    '',
+  appId: envStr(import.meta.env.VITE_FIREBASE_APP_ID) || fallbackConfig.appId || '',
+};
+
+const dbId =
+  envDatabaseId || (usingDifferentProject ? undefined : fallbackConfig.firestoreDatabaseId);
+
+// Initialize Firebase single instance using the resolved database ID
+const app = initializeApp(resolvedFirebaseConfig);
+export const db = dbId ? getFirestore(app, dbId) : getFirestore(app);
+export const auth = getAuth(app);
+export const isFirebaseEnabled = Boolean(
+  resolvedFirebaseConfig.projectId && resolvedFirebaseConfig.apiKey
+);
+
+export function isFirebaseAuthConfigValid(): boolean {
+  const apiKey = resolvedFirebaseConfig.apiKey.trim();
+  const authDomain = resolvedFirebaseConfig.authDomain.trim();
+  if (!apiKey || !authDomain) return false;
+  const lowerKey = apiKey.toLowerCase();
+  const lowerDomain = authDomain.toLowerCase();
+  if (
+    lowerKey.includes('your_') ||
+    lowerKey.includes('placeholder') ||
+    lowerDomain.includes('your_') ||
+    lowerDomain.includes('example.com')
+  ) {
+    return false;
+  }
+  return apiKey.length >= 20 && authDomain.includes('.');
+}
+
+// Least-privilege & Incremental Authorization scopes
+export const BASE_SCOPES = ['openid', 'email', 'profile'];
+export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+export const WORKSPACE_SCOPES = [DRIVE_FILE_SCOPE, CALENDAR_EVENTS_SCOPE];
+
+function createGoogleProvider(
+  scopes: string[] = BASE_SCOPES,
+  promptMode: 'select_account' | 'consent' | 'none' = 'select_account'
+): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  const uniqueScopes = Array.from(
+    new Set([...BASE_SCOPES, ...scopes.filter((s) => s !== 'https://www.googleapis.com/auth/drive')])
+  );
+  for (const scope of uniqueScopes) {
+    if (scope === 'openid' || scope === 'email' || scope === 'profile') continue;
+    provider.addScope(scope);
+  }
+  const params: Record<string, string> = {
+    include_granted_scopes: 'true',
+  };
+  if (promptMode === 'consent') {
+    params.prompt = 'consent select_account';
+  } else if (promptMode === 'select_account') {
+    params.prompt = 'select_account';
+  }
+  provider.setCustomParameters(params);
+  return provider;
+}
+
+// Access token & granted scopes kept strictly in memory (never in localStorage/sessionStorage)
+let cachedAccessToken: string | null = null;
+let cachedGrantedScopes: string[] = [];
+let isSigningIn = false;
+
+export function getAccessToken(): string | null {
+  return cachedAccessToken;
+}
+
+export function getGrantedScopes(): string[] {
+  return [...cachedGrantedScopes];
+}
+
+export function setGrantedScopes(scopes: string[]): void {
+  cachedGrantedScopes = Array.from(new Set(scopes.filter(Boolean)));
+}
+
+export function hasGrantedScope(scope: string): boolean {
+  return cachedGrantedScopes.includes(scope);
+}
+
+export function clearAccessToken(): void {
+  cachedAccessToken = null;
+}
+
+export function clearSessionMemory(): void {
+  cachedAccessToken = null;
+  cachedGrantedScopes = [];
+}
+
+export function setAccessToken(token: string | null): void {
+  cachedAccessToken = token;
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((p) => ({
+          providerId: p.providerId,
+          email: p.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+// Validate connection on boot (non-blocking)
+async function testConnection() {
+  if (!isFirebaseEnabled || !db) return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Vui lòng kiểm tra cấu hình kết nối Firebase (client is offline).');
+    }
+  }
+}
+void testConnection();
+
+export function mapFirebaseUser(fbUser: FirebaseUser, accessToken?: string | null): User {
+  return {
+    id: fbUser.uid,
+    name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Người dùng Google',
+    email: fbUser.email || '',
+    picture: fbUser.photoURL || '',
+    accessToken: accessToken || undefined,
+  };
+}
+
+export function subscribeToAuth(
+  onAuthChange: (user: User | null, hasDriveToken: boolean) => void
+): () => void {
+  return onAuthStateChanged(auth, (fbUser) => {
+    if (fbUser) {
+      onAuthChange(mapFirebaseUser(fbUser, cachedAccessToken), Boolean(cachedAccessToken));
+    } else {
+      if (!isSigningIn) {
+        cachedAccessToken = null;
+      }
+      onAuthChange(null, false);
+    }
+  });
+}
+
+/**
+ * Interactive Web Google Sign-In (basic scopes only: openid email profile).
+ * Must be triggered by a user gesture (click).
+ */
+export async function signInWithGoogle(forceConsent = false): Promise<{
+  user: User;
+  accessToken: string | null;
+  grantedScopes: string[];
+}> {
+  return signInWithGoogleScopes(
+    BASE_SCOPES,
+    forceConsent ? 'consent' : 'select_account'
+  );
+}
+
+/**
+ * Incremental Authorization for Web Google Sign-In using include_granted_scopes=true.
+ */
+export async function signInWithGoogleScopes(
+  requestedScopes: string[] = BASE_SCOPES,
+  promptMode: 'select_account' | 'consent' = 'select_account'
+): Promise<{
+  user: User;
+  accessToken: string | null;
+  grantedScopes: string[];
+}> {
+  isSigningIn = true;
+  try {
+    const mergedRequest = Array.from(new Set([...BASE_SCOPES, ...cachedGrantedScopes, ...requestedScopes]));
+    const provider = createGoogleProvider(mergedRequest, promptMode);
+    const result = await signInWithPopup(auth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedAccessToken = credential.accessToken;
+    }
+    const nextScopes = Array.from(new Set([...cachedGrantedScopes, ...mergedRequest]));
+    cachedGrantedScopes = nextScopes;
+    return {
+      user: mapFirebaseUser(result.user, cachedAccessToken),
+      accessToken: cachedAccessToken,
+      grantedScopes: [...nextScopes],
+    };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+/**
+ * Bridges tokens obtained via Electron RFC 8252 Loopback + PKCE flow into Firebase Auth.
+ * Ensures auth.currentUser.uid matches Firestore security rules 100%.
+ */
+export async function signInWithGoogleCredential(
+  idToken?: string,
+  accessToken?: string,
+  grantedScopes?: string[]
+): Promise<{
+  user: User;
+  accessToken: string | null;
+  grantedScopes: string[];
+}> {
+  isSigningIn = true;
+  try {
+    if (!isFirebaseEnabled) {
+      throw new Error('FIREBASE_DISABLED');
+    }
+    if (!idToken && !accessToken) {
+      throw new Error('Thiếu mã xác thực Google (id_token / access_token).');
+    }
+    const credential = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+    const result = await signInWithCredential(auth, credential);
+    if (accessToken) {
+      cachedAccessToken = accessToken;
+    }
+    if (grantedScopes && grantedScopes.length > 0) {
+      setGrantedScopes([...cachedGrantedScopes, ...grantedScopes]);
+    }
+    return {
+      user: mapFirebaseUser(result.user, cachedAccessToken),
+      accessToken: cachedAccessToken,
+      grantedScopes: getGrantedScopes(),
+    };
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function signOutUser(): Promise<void> {
+  clearSessionMemory();
+  await signOut(auth);
+}
+
+/**
+ * Strict Firestore guard: prevents permission errors when signed out or UID mismatches.
+ */
+export function canUseFirestore(userId?: string | null): boolean {
+  return Boolean(
+    isFirebaseEnabled &&
+      db &&
+      userId &&
+      userId !== 'guest' &&
+      auth?.currentUser &&
+      auth.currentUser.uid === userId
+  );
+}
+
+/**
+ * Recursively sanitize payload before writing to Firestore:
+ * removes undefined, functions, symbols, NaN/Infinity, converts Date to ms timestamp, flattens nested arrays.
+ */
+export function sanitizeFirestoreData<T>(input: T): T {
+  const clean = (val: unknown): unknown => {
+    if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+      return undefined;
+    }
+    if (val === null) return null;
+    if (typeof val === 'number') {
+      return Number.isFinite(val) ? val : null;
+    }
+    if (val instanceof Date) {
+      return val.getTime();
+    }
+    if (Array.isArray(val)) {
+      const flattened: unknown[] = [];
+      for (const item of val) {
+        if (Array.isArray(item)) {
+          for (const nested of item) {
+            const c = clean(nested);
+            if (c !== undefined) flattened.push(c);
+          }
+        } else {
+          const c = clean(item);
+          if (c !== undefined) flattened.push(c);
+        }
+      }
+      return flattened;
+    }
+    if (typeof val === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        const c = clean(v);
+        if (c !== undefined) {
+          out[k] = c;
+        }
+      }
+      return out;
+    }
+    return val;
+  };
+  return clean(input) as T;
+}
+
+/**
+ * Safe localStorage wrapper handling QuotaExceededError gracefully.
+ */
+export function safeLocalSave(key: string, data: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+    return true;
+  } catch (err) {
+    console.warn('Không thể lưu vào bộ nhớ cục bộ (có thể đã đầy dung lượng):', err);
+    return false;
+  }
+}
+
+export function safeLocalRead<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+const tasksKey = (userId: string) => `v_assistant_tasks_${userId}`;
+const docsKey = (userId: string) => `v_assistant_official_docs_${userId}`;
+const activitiesKey = (userId: string) => `v_assistant_activities_${userId}`;
+
+// ==================== TASKS ====================
+
+export async function loadTasks(userId: string): Promise<Task[]> {
+  const localData = safeLocalRead<Task[]>(tasksKey(userId), []);
+  if (!canUseFirestore(userId)) {
+    return sortTasksByStatusAndDate(localData);
+  }
+  try {
+    const q = query(
+      collection(db, 'tasks'),
+      where('userId', '==', userId),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    const remote: Task[] = [];
+    snap.forEach((docSnap) => {
+      remote.push(docSnap.data() as Task);
+    });
+    // Merge local-only attachments (e.g., DataURL fallback stripped from Firestore) if matching ID
+    const localMap = new Map(localData.map((t) => [t.id, t]));
+    const merged = remote.map((r) => {
+      const localMatch = localMap.get(r.id);
+      if (localMatch && localMatch.attachments && r.attachments) {
+        const mergedAtts = r.attachments.map((att) => {
+          if (att.fileId.startsWith('local_') && !att.webViewLink) {
+            const found = localMatch.attachments?.find((la) => la.fileId === att.fileId);
+            return found || att;
+          }
+          return att;
+        });
+        return { ...r, attachments: mergedAtts };
+      }
+      return r;
+    });
+    safeLocalSave(tasksKey(userId), merged);
+    return sortTasksByStatusAndDate(merged);
+  } catch (err) {
+    console.warn('Chuyển sang dữ liệu công việc cục bộ do lỗi Firestore:', err);
+    return sortTasksByStatusAndDate(localData);
+  }
+}
+
+function stripLargeDataUrlsFromTask(task: Task): Task {
+  if (!task.attachments || task.attachments.length === 0) return task;
+  const trimmed = task.attachments.map((att) => {
+    if (att.webViewLink && att.webViewLink.startsWith('data:') && att.webViewLink.length > 50_000) {
+      return { ...att, webViewLink: undefined };
+    }
+    return att;
+  });
+  return { ...task, attachments: trimmed };
+}
+
+export async function saveTask(userId: string, task: Task, isNew = true): Promise<Task> {
+  const email = (task.userEmail || auth.currentUser?.email || '').trim().toLowerCase();
+  const cleanTask: Task = {
+    ...task,
+    userId,
+    ...(email ? { userEmail: email } : {}),
+    title: task.title.trim().slice(0, 512),
+    shortDescription: task.shortDescription?.slice(0, 2048),
+    linkUrl: task.linkUrl?.slice(0, 2048),
+    detailedNotes: task.detailedNotes?.slice(0, 16000),
+    updatedAt: Date.now(),
+    createdAt: task.createdAt || Date.now(),
+  };
+
+  // Always save full record (including local DataURLs) to localStorage cache
+  const existingLocal = safeLocalRead<Task[]>(tasksKey(userId), []);
+  const nextLocal = [cleanTask, ...existingLocal.filter((t) => t.id !== cleanTask.id)];
+  safeLocalSave(tasksKey(userId), nextLocal);
+
+  if (canUseFirestore(userId)) {
+    const fsPayload = sanitizeFirestoreData(stripLargeDataUrlsFromTask(cleanTask));
+    const path = `tasks/${cleanTask.id}`;
+    try {
+      if (isNew) {
+        await setDoc(doc(db, 'tasks', cleanTask.id), fsPayload);
+      } else {
+        const { id: _id, userId: _uid, createdAt: _c, ...updateFields } = fsPayload;
+        await updateDoc(doc(db, 'tasks', cleanTask.id), updateFields);
+      }
+    } catch (err) {
+      // Fallback safely: if doc didn't exist on update, try setDoc
+      if (!isNew) {
+        try {
+          await setDoc(doc(db, 'tasks', cleanTask.id), fsPayload);
+          return cleanTask;
+        } catch (innerErr) {
+          handleFirestoreError(innerErr, OperationType.WRITE, path);
+        }
+      }
+      handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+    }
+  }
+  return cleanTask;
+}
+
+export async function deleteTaskRecord(userId: string, taskId: string): Promise<void> {
+  const existingLocal = safeLocalRead<Task[]>(tasksKey(userId), []);
+  safeLocalSave(
+    tasksKey(userId),
+    existingLocal.filter((t) => t.id !== taskId)
+  );
+  if (canUseFirestore(userId)) {
+    try {
+      await deleteDoc(doc(db, 'tasks', taskId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `tasks/${taskId}`);
+    }
+  }
+}
+
+// ==================== OFFICIAL DOCUMENTS ====================
+
+export async function loadOfficialDocuments(userId: string): Promise<OfficialDocument[]> {
+  const localData = safeLocalRead<OfficialDocument[]>(docsKey(userId), []);
+  if (!canUseFirestore(userId)) {
+    return sortOfficialDocuments(localData);
+  }
+  try {
+    const q = query(
+      collection(db, 'official_documents'),
+      where('userId', '==', userId),
+      limit(300)
+    );
+    const snap = await getDocs(q);
+    const remote: OfficialDocument[] = [];
+    snap.forEach((docSnap) => {
+      remote.push(docSnap.data() as OfficialDocument);
+    });
+    const localMap = new Map(localData.map((d) => [d.id, d]));
+    const merged = remote.map((r) => {
+      const localMatch = localMap.get(r.id);
+      if (localMatch && localMatch.attachments && r.attachments) {
+        const mergedAtts = r.attachments.map((att) => {
+          if (att.id.startsWith('local_') && !att.dataUrl) {
+            const found = localMatch.attachments.find((la) => la.id === att.id);
+            return found || att;
+          }
+          return att;
+        });
+        return { ...r, attachments: mergedAtts };
+      }
+      return r;
+    });
+    safeLocalSave(docsKey(userId), merged);
+    return sortOfficialDocuments(merged);
+  } catch (err) {
+    console.warn('Chuyển sang dữ liệu văn bản cục bộ do lỗi Firestore:', err);
+    return sortOfficialDocuments(localData);
+  }
+}
+
+function stripLargeDataUrlsFromDoc(docItem: OfficialDocument): OfficialDocument {
+  if (!docItem.attachments || docItem.attachments.length === 0) return docItem;
+  const trimmed = docItem.attachments.map((att) => {
+    if (att.dataUrl && att.dataUrl.length > 50_000) {
+      return { ...att, dataUrl: undefined };
+    }
+    return att;
+  });
+  return { ...docItem, attachments: trimmed };
+}
+
+export async function saveOfficialDocument(
+  userId: string,
+  docItem: OfficialDocument
+): Promise<OfficialDocument> {
+  const email = (docItem.userEmail || auth.currentUser?.email || '').trim().toLowerCase();
+  const cleanDoc: OfficialDocument = {
+    ...docItem,
+    userId,
+    ...(email ? { userEmail: email } : {}),
+    docNumber: docItem.docNumber.trim().slice(0, 256),
+    summary: docItem.summary.trim().slice(0, 4096),
+    source: docItem.source.trim().slice(0, 512),
+    updatedAt: Date.now(),
+    createdAt: docItem.createdAt || Date.now(),
+  };
+
+  const existingLocal = safeLocalRead<OfficialDocument[]>(docsKey(userId), []);
+  safeLocalSave(docsKey(userId), [
+    cleanDoc,
+    ...existingLocal.filter((d) => d.id !== cleanDoc.id),
+  ]);
+
+  if (canUseFirestore(userId)) {
+    const fsPayload = sanitizeFirestoreData(stripLargeDataUrlsFromDoc(cleanDoc));
+    try {
+      await setDoc(doc(db, 'official_documents', cleanDoc.id), fsPayload);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `official_documents/${cleanDoc.id}`);
+    }
+  }
+  return cleanDoc;
+}
+
+export async function deleteOfficialDocumentRecord(
+  userId: string,
+  docId: string
+): Promise<void> {
+  const existingLocal = safeLocalRead<OfficialDocument[]>(docsKey(userId), []);
+  safeLocalSave(
+    docsKey(userId),
+    existingLocal.filter((d) => d.id !== docId)
+  );
+  if (canUseFirestore(userId)) {
+    try {
+      await deleteDoc(doc(db, 'official_documents', docId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `official_documents/${docId}`);
+    }
+  }
+}
+
+// ==================== USER ACTIVITIES ====================
+
+export async function logUserActivity(
+  user: User,
+  action: string,
+  module: UserActivity['module'],
+  details?: string
+): Promise<void> {
+  const userId = user.id || 'guest';
+  const entry: UserActivity = {
+    id: generateId('act'),
+    userId,
+    userEmail: user.email || '',
+    userName: user.name || '',
+    action: action.slice(0, 256),
+    module,
+    details: details?.slice(0, 2048),
+    createdAt: getVietnamTimestampString(),
+    timestamp: Date.now(),
+  };
+
+  const existingLocal = safeLocalRead<UserActivity[]>(activitiesKey(userId), []);
+  const nextLocal = [entry, ...existingLocal].slice(0, 200);
+  safeLocalSave(activitiesKey(userId), nextLocal);
+
+  if (canUseFirestore(userId)) {
+    try {
+      await setDoc(doc(db, 'user_activities', entry.id), sanitizeFirestoreData(entry));
+    } catch (err) {
+      // Activity logging must never break primary user flows
+      console.warn('Không thể ghi nhật ký hoạt động lên Firestore:', err);
+    }
+  }
+}

@@ -1,0 +1,113 @@
+name: Auto OTA Feature Update
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'scripts/git-meta.mjs'
+      - 'scripts/pack-ota.mjs'
+      - '.github/workflows/auto-ota-update.yml'
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: 'Release notes / feature description (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-ota:
+    name: Build & Publish OTA Hot-Update Bundle
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (full history for exact Git revision count)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Verify Khmer Chankitek calendar
+        run: npm run verify:khmer
+
+      - name: Type-check TypeScript
+        run: npm run typecheck
+
+      - name: Build icons and Vite web bundle
+        env:
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_DATABASE_ID }}
+          VITE_SYSTEM_ADMIN_EMAILS: ${{ secrets.VITE_SYSTEM_ADMIN_EMAILS }}
+          VITE_PRINCIPAL_ADMIN_EMAILS: ${{ secrets.VITE_PRINCIPAL_ADMIN_EMAILS }}
+        run: |
+          npm run ensure:icon
+          npm run build:web
+
+      - name: Pack OTA zip bundle & generate ota-manifest.json
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          OTA_RELEASE_REPO: ${{ secrets.OTA_RELEASE_REPO }}
+          OTA_CHANGELOG: ${{ inputs.changelog }}
+        run: node scripts/pack-ota.mjs
+
+      - name: Publish OTA bundle to fixed release tag ota-latest
+        env:
+          DEFAULT_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OTA_RELEASE_REPO: ${{ secrets.OTA_RELEASE_REPO }}
+          OTA_RELEASE_TOKEN: ${{ secrets.OTA_RELEASE_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$OTA_RELEASE_REPO" ] && [ -n "$OTA_RELEASE_TOKEN" ]; then
+            TARGET_REPO="$OTA_RELEASE_REPO"
+            export GH_TOKEN="$OTA_RELEASE_TOKEN"
+            echo "Publishing OTA bundle to external public release repo: $TARGET_REPO"
+          else
+            TARGET_REPO="$SOURCE_REPO"
+            export GH_TOKEN="$DEFAULT_GH_TOKEN"
+            echo "Publishing OTA bundle to repository: $TARGET_REPO"
+          fi
+
+          if gh release view ota-latest --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "Updating existing ota-latest release assets..."
+            gh release upload ota-latest \
+              ota-dist/my-work-ota-bundle.zip \
+              ota-dist/ota-manifest.json \
+              --repo "$TARGET_REPO" \
+              --clobber
+            gh release edit ota-latest \
+              --repo "$TARGET_REPO" \
+              --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
+              --notes-file ota-dist/release-notes.md \
+              --latest=false
+          else
+            echo "Creating new ota-latest release..."
+            gh release create ota-latest \
+              ota-dist/my-work-ota-bundle.zip \
+              ota-dist/ota-manifest.json \
+              --repo "$TARGET_REPO" \
+              --title "MY WORK - Goi cap nhat tinh nang tu dong (OTA)" \
+              --notes-file ota-dist/release-notes.md \
+              --latest=false
+          fi

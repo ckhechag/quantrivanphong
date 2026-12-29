@@ -1,0 +1,424 @@
+# SIÊU CÂU LỆNH: XÂY DỰNG PHẦN MỀM "MY WORK" (4 PHÂN HỆ HÀNH CHÍNH & LỊCH VẠN NIÊN)
+
+## 1. VAI TRÒ, MỤC TIÊU & KIẾN TRÚC TỔNG THỂ
+Bạn là Kỹ sư Senior Full-stack React/TypeScript & Firebase. Hãy xây dựng hoàn chỉnh ứng dụng web **MY WORK** đạt chuẩn sản xuất (production-grade), phục vụ cán bộ quản lý, giáo viên và nhân viên hành chính văn phòng với **4 phân hệ tích hợp trong một nền tảng thống nhất**:
+
+1. **Lịch Việt (`VietnameseCalendar` – Đặt trên cùng / Mặc định khi mở ứng dụng)**: Hiển thị lịch tháng hiện tại gồm song song ngày Dương lịch và ngày Âm lịch Việt Nam chuẩn múi giờ UTC+7, cho phép chọn/tra cứu ngày Dương – Âm của bất kỳ mốc thời gian nào.
+2. **Lịch Khmer (`KhmerCalendar`)**: Xây dựng theo chuẩn cấu trúc hiển thị và dữ liệu tham chiếu từ trang web `https://khmer-lunar-calendar.com/`, trình bày dạng lưới lịch đồng bộ y hệt **Lịch Việt**, hiển thị ngày Dương – ngày Âm Khmer (*Kaeut/Roch*, tháng Khmer, năm Phật lịch B.E., ngày Thngai Sil, lễ hội truyền thống) và cho phép xem bất kỳ tháng/năm nào.
+3. **Quản lý công việc (`TaskManagement` – Task Pro)**: Theo dõi tiến độ nhiệm vụ, đếm ngược thời hạn, đính kèm tệp Google Drive, đồng bộ Google Lịch, biểu đồ thống kê và xuất báo cáo Word hành chính.
+4. **Quản lý văn bản đi & đến (`OfficialDocumentManagement`)**: Số hóa công văn đi/đến, tự động phân loại thư mục theo năm trên Google Drive, xem file chế độ chỉ đọc (read-only), lọc/tìm kiếm/phân trang và xuất bảng thống kê Word khổ ngang.
+
+### Bố cục điều hướng tổng thể (App Shell)
+- **Thanh Header / Navigation trên cùng** mang thương hiệu **MY WORK** (Logo + tên phần mềm), chứa 4 tab chuyển phân hệ rõ ràng theo đúng thứ tự:
+  1. `Lịch Việt` (mặc định mở đầu tiên, nằm trên cùng)
+  2. `Lịch Khmer`
+  3. `Quản lý công việc`
+  4. `Quản lý văn bản`
+- Khu vực bên phải Header hiển thị trạng thái tài khoản Google/Firebase (Avatar, tên người dùng, nút Đăng nhập Google / Đăng xuất, chỉ báo trạng thái kết nối Google Drive).
+- Khi đang ở trang chủ mặc định, **Lịch Việt luôn hiển thị ngay trên cùng** kèm các thẻ lối tắt truy cập nhanh sang 3 phân hệ còn lại để thao tác tiện lợi trên cả máy tính và điện thoại.
+
+### Phong cách thiết kế chung (UI/UX)
+- Ngôn ngữ giao diện: **100% Tiếng Việt** (riêng phân hệ Lịch Khmer hiển thị song ngữ chữ Khmer kèm phiên âm/giải thích Tiếng Việt rõ ràng, trang trọng).
+- Màu chủ đạo (Brand Accent): Đỏ hành chính `#C1272D` (hover `#A02025` / `red-700`), kết hợp nền sáng `#F1F5F9` / `#F8FAFC` / `#F0F4F8`, card trắng bo góc lớn, viền mảnh `slate-200` / `gray-200`.
+- Màu ngữ nghĩa:
+  - Hoàn thành / Đã kết nối Drive / Excel: Emerald (`#10b981`)
+  - Đang thực hiện / Hôm nay / Cảnh báo / Ngày Rằm & Thngai Sil: Amber (`#f59e0b`)
+  - Quá hạn / Văn bản đi / Hành động xóa / Ngày lễ lớn: Rose / Red (`#C1272D`, `#991B1B`)
+  - Văn bản đến / File Word: Blue (`#1E40AF`, `blue-600`)
+- Chuyển động mượt bằng `motion/react` (`AnimatePresence`, modal scale/fade, layout row transition).
+- Tương thích hoàn toàn Desktop & Mobile (bảng có `overflow-x-auto`, lưới lịch responsive, menu di động gọn gàng).
+
+---
+
+## 2. CÔNG NGHỆ & THƯ VIỆN BẮT BUỘC
+- **Frontend**: React 18/19 + TypeScript + Vite + Tailwind CSS v4.
+- **Icons**: `lucide-react`.
+- **Animation**: `motion` (`motion/react`).
+- **Biểu đồ**: `recharts` (`ResponsiveContainer`, `PieChart`, `Pie`, `Cell`, `BarChart`, `Bar`, `XAxis`, `YAxis`, `CartesianGrid`, `Tooltip`).
+- **Xử lý ngày tháng & Lịch âm**:
+  - `date-fns` (locale `vi`, `format`, `parseISO`, `subDays`).
+  - Module tính **Âm lịch Việt Nam** thuần TypeScript (`vietnameseLunar.ts` theo thuật toán thiên văn Hồ Ngọc Đức, múi giờ `UTC+7`, hỗ trợ tra cứu chính xác từ năm 1900 đến 2100, không cần API ngoài).
+  - Module tính **Lịch Âm - Dương Khmer** thuần TypeScript (`khmerLunar.ts` theo chuẩn Chankitek đối chiếu với `https://khmer-lunar-calendar.com/`, hỗ trợ tra cứu 1900–2100, chạy offline mượt mà và kèm liên kết/tùy chọn đối chiếu trực tiếp trang gốc).
+- **Xuất Word `.docx`**: `docx` (`Document`, `Packer`, `Paragraph`, `TextRun`, `Table`, `TableRow`, `TableCell`, `WidthType`, `AlignmentType`, `PageOrientation`, `BorderStyle`) + `file-saver` (`saveAs`).
+- **Cơ sở dữ liệu & Xác thực**: Firebase Firestore (`firebase/firestore`) + Firebase Auth (`firebase/auth`), có fallback tự động sang `localStorage`.
+- **Google APIs (Client-side với OAuth Access Token qua header `Bearer`)**:
+  - Google Drive REST API v3
+  - Google Calendar REST API v3
+
+---
+
+## 3. CẤU TRÚC DỮ LIỆU (TYPESCRIPT INTERFACES)
+
+```ts
+export interface User {
+  id: string;
+  name: string;
+  email: string;
+  picture: string;
+  accessToken?: string;
+}
+
+export interface VietnameseLunarDate {
+  solarDay: number;
+  solarMonth: number;
+  solarYear: number;
+  lunarDay: number;
+  lunarMonth: number;
+  lunarYear: number;
+  isLeapMonth: boolean;
+  canChiDay: string;     // VD: Giáp Tý
+  canChiMonth: string;   // VD: Bính Dần
+  canChiYear: string;    // VD: Bính Ngọ
+  holidayName?: string;  // Ngày lễ Dương lịch hoặc Âm lịch (nếu có)
+}
+
+export interface KhmerLunarDate {
+  solarDay: number;
+  solarMonth: number;
+  solarYear: number;
+  khmerDayNumber: number;       // 1..15
+  moonPhase: 'កើត' | 'រោច';     // Kaeut (trăng tròn dần) | Roch (trăng khuyết dần)
+  moonPhaseVi: 'Thượng tuần (Kaeut)' | 'Hạ tuần (Roch)';
+  khmerMonthKh: string;         // VD: មិគសិរ, បុស្ស, មាឃ, ផល្គុន, ចេត្រ, ពិសាខ...
+  khmerMonthVi: string;         // Phiên âm tiếng Việt
+  buddhistYear: number;         // Năm Phật lịch (B.E.)
+  animalYearKh: string;         // 12 con giáp tiếng Khmer
+  animalYearVi: string;         // 12 con giáp tiếng Việt
+  isThngaiSil: boolean;         // Ngày giữ giới (8 Kaeut, 15 Kaeut, 8 Roch, 14/15 Roch)
+  holidayNameKh?: string;       // Tên lễ tiếng Khmer
+  holidayNameVi?: string;       // Tên lễ tiếng Việt (Chol Chnam Thmay, Sene Dolta, Ok Om Bok...)
+}
+
+export interface TaskAttachment {
+  name: string;
+  fileId: string;        // Google Drive fileId hoặc tiền tố 'local_' nếu lưu cục bộ
+  webViewLink?: string;  // Link xem trên Drive hoặc DataURL fallback
+  mimeType?: string;
+  iconLink?: string;
+}
+
+export interface Task {
+  id: string;
+  userId: string;
+  title: string;
+  shortDescription?: string;
+  linkUrl?: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority: 'low' | 'medium' | 'high';
+  startDate?: string;    // YYYY-MM-DD
+  dueDate?: string;      // YYYY-MM-DD
+  detailedNotes?: string; // Hỗ trợ ghi chú Markdown
+  attachments?: TaskAttachment[];
+  syncToCalendar?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OfficialDocumentAttachment {
+  id: string;
+  name: string;
+  mimeType?: string;
+  size?: number;
+  driveFileId?: string;
+  webViewLink?: string;
+  iconLink?: string;
+  dataUrl?: string;      // Fallback DataURL khi chưa có Drive token hoặc lỗi upload
+}
+
+export interface OfficialDocument {
+  id: string;
+  userId: string;
+  documentType: 'đi' | 'đến';
+  docNumber: string;     // VD: 01/QĐ-UBND, 12/TB-THAO
+  summary: string;       // Nội dung tóm tắt / trích yếu
+  source: string;        // Cơ quan ban hành / Nơi nhận
+  releaseDate: string;   // YYYY-MM-DD
+  year: number;          // Tự trích từ releaseDate (VD: 2026)
+  attachments: OfficialDocumentAttachment[];
+  driveFolderId?: string; // ID thư mục năm trên Google Drive
+  createdAt: string | number;
+  updatedAt: string | number;
+}
+
+export interface UserActivity {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  userName?: string;
+  action: string;
+  module: 'calendar_vn' | 'calendar_khmer' | 'task' | 'document' | 'official_document' | 'system' | 'auth';
+  details?: string;
+  createdAt: string;     // Giờ VN (UTC+7): YYYY-MM-DD HH:mm:ss
+  timestamp?: number;
+}
+```
+
+---
+
+## 4. LƯU TRỮ KÉP (FIRESTORE + LOCALSTORAGE) & BẢO MẬT
+
+### 4.1. Nguyên tắc lưu trữ & Guard xác thực (`firebaseService.ts`)
+- Tạo hàm kiểm tra `canUseFirestore(userId)`:
+  - Chỉ truy vấn/ghi Firestore khi `isFirebaseEnabled && db && userId && userId !== 'guest' && auth?.currentUser && auth.currentUser.uid === userId`.
+  - Nếu chưa đăng nhập Firebase Auth hoặc `userId` không khớp UID hiện tại, **TUYỆT ĐỐI không gọi Firestore** để tránh lỗi `Missing or insufficient permissions`, tự động chuyển sang đọc/ghi `localStorage`.
+- Khóa `localStorage` chuẩn (theo từng `userId`):
+  - `v_assistant_tasks_${userId}`
+  - `v_assistant_official_docs_${userId}`
+  - `v_assistant_activities_${userId}`
+- Trước khi ghi Firestore, chạy hàm `sanitizeFirestoreData(obj)` để loại bỏ `undefined`, `function`, `symbol`, `NaN`/`Infinity`, chuyển `Date` sang timestamp ms, phẳng hóa mảng lồng nhau.
+- Bọc `localStorage.setItem` trong `safeLocalSave()` xử lý an toàn `QuotaExceededError`.
+- Mọi thao tác tạo / cập nhật / xóa đều tự động ghi log vào `user_activities` (giới hạn 200 bản ghi gần nhất ở localStorage).
+
+### 4.2. Quy tắc bảo mật Firestore (`firestore.rules`)
+- Default deny toàn bộ (`match /{document=**} { allow read, write: if false; }`).
+- **Collection `tasks/{taskId}`**:
+  - Bắt buộc các trường: `id` (string <= 128), `userId` (string <= 128), `title` (string <= 512), `status` (string <= 64); `updatedAt` (number | timestamp | request.time).
+  - `get`, `list`, `delete`: `isSignedIn() && resource.data.userId == request.auth.uid`.
+  - `create`: `isSignedIn() && request.resource.data.userId == request.auth.uid && isValidTask(...)`.
+  - `update`: giữ nguyên `userId` và `id` (`request.resource.data.id == resource.data.id`).
+- **Collection `official_documents/{docId}`**:
+  - Bắt buộc các trường: `id` (string <= 128), `userId` (string <= 128), `documentType` (string <= 64), `summary` (string <= 4096); `updatedAt` (number | timestamp | request.time).
+  - Kiểm tra chủ sở hữu `userId == request.auth.uid` nghiêm ngặt cho `get`, `list`, `create`, `update`, `delete` và không cho phép đổi `id` khi update.
+- **Collection `user_activities/{activityId}`**:
+  - Bắt buộc `id`, `userId`, `action`, `module`; chỉ chủ sở hữu mới đọc/ghi/xóa được.
+
+---
+
+## 5. TÍCH HỢP GOOGLE DRIVE & GOOGLE CALENDAR (REST API v3)
+
+### 5.1. `driveService.ts`
+- **Tạo thư mục nếu chưa tồn tại** (`createFolderIfMissing(accessToken, folderName, parentFolderId?)`):
+  - Tìm bằng `q = "name = '${folderName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"` (thêm `and '${parentFolderId}' in parents` nếu có thư mục cha).
+  - Nếu chưa có thì `POST https://www.googleapis.com/drive/v3/files`.
+- **Cây thư mục chuẩn trên Drive**:
+  - Phân hệ Công việc: thư mục gốc `QUẢN LÝ CÔNG VIỆC`.
+  - Phân hệ Văn bản: hàm `getOrCreateYearFolder(accessToken, 'Quản lý văn bản', year)` tạo tự động `Quản lý văn bản/{NĂM}` (ví dụ `Quản lý văn bản/2026`).
+- **Upload file** (`uploadFile`): `POST https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink,iconLink` dùng `FormData` gồm `metadata` (JSON) và `file`.
+- **Xóa file** (`deleteFile`): `DELETE https://www.googleapis.com/drive/v3/files/${fileId}` (bỏ qua 404).
+- **Xử lý lỗi HTTP 401/403**:
+  - Throw thông báo tiếng Việt rõ ràng (`401: Phiên làm việc hết hạn`, `403: Thiếu quyền Google Drive`).
+  - Gọi callback `onTokenInvalid()` để hạ trạng thái kết nối và nhắc người dùng kết nối lại Drive; lúc khởi động không tự bật popup cưỡng bức.
+
+### 5.2. `calendarService.ts`
+- Hàm `createEvent(accessToken, task)`:
+  - `POST https://www.googleapis.com/calendar/v3/calendars/primary/events`.
+  - Sự kiện cả ngày (`start.date` = `startDate || dueDate || hôm nay`, `end.date` = ngày kế tiếp của `rawDueDate` theo chuẩn exclusive end date của Google Calendar).
+  - `summary`: `task.title`.
+  - `description`: trình bày có cấu trúc với tiêu đề, mô tả ngắn, đường link, ngày kết thúc, mức độ ưu tiên (Cao/Trung bình/Thấp), ghi chú chi tiết và dòng chữ ký nguồn đồng bộ.
+  - `location`: gán `task.linkUrl` nếu là URL `http://` hoặc `https://`.
+  - `reminders`: `{ useDefault: false, overrides: [{ method: 'popup', minutes: 60 }, { method: 'email', minutes: 1440 }] }`.
+
+---
+
+## 6. PHÂN HỆ 1 (TRÊN CÙNG): LỊCH VIỆT (`VietnameseCalendar.tsx`)
+
+### 6.1. Yêu cầu hiển thị & Vị trí
+- Đặt ở **vị trí trên cùng** (tab đầu tiên và là màn hình hiển thị mặc định ngay khi mở MY WORK).
+- Mặc định nạp chính xác **tháng hiện tại** theo đồng hồ hệ thống (múi giờ Việt Nam UTC+7).
+
+### 6.2. Thanh điều khiển & Tra cứu thời gian bất kỳ
+- **Điều hướng nhanh**: Nút `< Tháng trước`, `Tháng sau >`, nút **Hôm nay** (trở về ngay ngày/tháng hiện tại).
+- **Bộ chọn thời gian trực tiếp**: Dropdown chọn **Tháng (1–12)** và ô chọn/nhập **Năm (1900–2100)** để nhảy tức thì tới tháng cần xem.
+- **Bộ tra cứu / chuyển đổi ngày Dương ↔ Âm theo mốc thời gian bất kỳ**:
+  - Cho phép nhập trực tiếp một **Ngày Dương lịch (`DD/MM/YYYY`)** để xem ngay Ngày Âm lịch, Can Chi (Ngày/Tháng/Năm), Thứ trong tuần và Ngày lễ tương ứng, đồng thời tự động cuộn/highlight đúng ô ngày đó trên lưới lịch.
+  - Cho phép nhập một **Ngày Âm lịch** (ngày, tháng, năm, tùy chọn tháng nhuận) để quy đổi ngược ra Ngày Dương lịch chính xác.
+
+### 6.3. Lưới Lịch tháng (7 cột: Thứ 2 → Chủ nhật)
+- Mỗi ô ngày hiển thị:
+  - **Ngày Dương lịch** cỡ lớn, đậm ở góc trên trái (Chủ nhật tô đỏ `#C1272D`, Thứ 7 tô xám đậm/xanh).
+  - **Ngày Âm lịch** cỡ nhỏ tinh tế ở góc dưới phải (nếu là Mùng 1 Âm lịch hiển thị dạng `1/{tháng}` kèm chữ `(N)` nếu tháng nhuận và tô nổi bật màu `#C1272D`; ngày Rằm 15 đánh dấu chấm vàng cam).
+  - **Ngày hôm nay**: viền đỏ nổi bật `#C1272D` kèm nền đỏ nhạt `red-50` và nhãn nhỏ `Hôm nay`.
+  - **Liên kết thông minh với MY WORK**: hiển thị chấm tròn chỉ báo số lượng **Công việc có hạn** hoặc **Văn bản đến/đi** trong ngày đó (nếu có).
+- **Panel Chi tiết ngày đang chọn (bên phải trên Desktop / bên dưới trên Mobile)**:
+  - Hiển thị lớn ngày Dương, thứ, ngày Âm lịch đầy đủ (VD: `Ngày 20 tháng 11 năm Bính Ngọ`), Can Chi Ngày – Tháng – Năm, tên ngày lễ Việt Nam (Tết Nguyên Đán, Giỗ Tổ Hùng Vương, 30/4, 1/5, 2/9, 20/11...).
+  - Liệt kê các công việc đến hạn trong ngày đó (bấm để nhảy thẳng sang phân hệ Quản lý công việc).
+
+---
+
+## 7. PHÂN HỆ 2: LỊCH KHMER (`KhmerCalendar.tsx`)
+
+### 7.1. Nguyên tắc dữ liệu & Chuẩn tham chiếu
+- Xây dựng chuẩn hiển thị dựa theo trang web **`https://khmer-lunar-calendar.com/`**, thiết kế bố cục lưới lịch, bảng điều khiển và trải nghiệm người dùng **đồng nhất như Phân hệ Lịch Việt** (tông màu `#C1272D` kết hợp điểm nhấn vàng truyền thống Khmer `#D97706`).
+- **Chiến lược chống lỗi CORS & hoạt động 100% ổn định**:
+  - Sử dụng bộ máy tính toán **Lịch Âm - Dương Khmer (Chankitek)** nội bộ bằng TypeScript (`khmerLunar.ts`) hiệu chỉnh chuẩn theo `https://khmer-lunar-calendar.com/` để hiển thị tức thì mọi tháng/năm (1900–2100), đảm bảo chạy mượt cả khi ngoại tuyến, không bao giờ lỗi trắng trang do CORS.
+  - Tích hợp thanh **Tham chiếu nguồn `khmer-lunar-calendar.com`**: cung cấp nút **Mở đối chiếu trên khmer-lunar-calendar.com** (mở tab mới) và tùy chọn chuyển đổi chế độ **Xem lưới chuẩn MY WORK** / **Khung tham chiếu trực tuyến** (với fallback thân thiện nếu trang nguồn chặn iframe `X-Frame-Options`).
+
+### 7.2. Thanh điều khiển & Tra cứu thời gian
+- Đồng bộ thao tác giống hệt Lịch Việt: nút `< Tháng trước`, `Tháng sau >`, nút **Hôm nay**, dropdown chọn **Tháng (1–12)**, ô chọn **Năm (1900–2100)**, và ô **Chọn ngày bất kỳ** để tra cứu nhanh ngày Dương sang ngày Âm lịch Khmer (hiển thị cả tiếng Khmer lẫn tiếng Việt).
+
+### 7.3. Lưới Lịch Khmer 7 cột (Thứ 2 → Chủ nhật)
+- Tiêu đề thứ hiển thị song ngữ (VD: `Thứ 2 / ចន្ទ`, `Thứ 3 / អង្គារ`, ..., `Chủ nhật / អាទិត្យ`).
+- Mỗi ô ngày hiển thị rõ ràng, cân đối giống Lịch Việt:
+  - **Ngày Dương lịch** nổi bật ở trên.
+  - **Ngày Âm Khmer** ở dưới dạng ngắn gọn chuẩn (VD: `១ កើត` / `15 កើត` / `៨ រោច` kèm phiên âm nhỏ hoặc tooltip tiếng Việt).
+  - **Biểu tượng Ngày Thngai Sil (ថ្ងៃសីល – Ngày giữ giới Phật giáo)**: đánh dấu huy hiệu hoa sen / icon vàng cam `#f59e0b` vào các ngày `8 Kaeut`, `15 Kaeut`, `8 Roch`, và `14/15 Roch` giống cách hiển thị đặc trưng của `khmer-lunar-calendar.com`.
+  - **Ngày lễ truyền thống Khmer** tô màu đỏ nổi bật `#C1272D` (Tết Chol Chnam Thmay, Lễ Pchum Ben / Sene Dolta, Lễ Ok Om Bok, Lễ Visak Bochea, Meak Bochea...).
+- **Panel Chi tiết ngày Khmer đang chọn**:
+  - Hiển thị đầy đủ: Ngày Dương lịch, Ngày Âm lịch Khmer (chữ Khmer + giải nghĩa tiếng Việt), Tháng Khmer, Năm Phật lịch (**ព.ស. / B.E.**), Con giáp năm Khmer, trạng thái ngày **Thngai Sil**, và mô tả ngày lễ (nếu trùng lễ).
+  - Bảng chú giải ký hiệu trực quan ở chân lịch (Kaeut = Trăng tròn dần, Roch = Trăng khuyết dần, Biểu tượng Thngai Sil, Ngày lễ lớn).
+
+---
+
+## 8. PHÂN HỆ 3: QUẢN LÝ CÔNG VIỆC (`TaskManagement.tsx`)
+
+### 8.1. Bố cục chính
+- **Sidebar bên trái (`w-64`)**:
+  - Logo + thương hiệu **Task Pro**.
+  - 2 mục điều hướng: **Bảng điều khiển** (`dashboard`) và **Báo cáo tiến độ** (`reports`).
+  - Nút **Quay lại trang chủ (Lịch Việt)** ở cuối sidebar.
+- **Khu vực nội dung chính (`flex-1 overflow-y-auto`)** chứa view đang chọn và các modal nổi.
+
+### 8.2. Màn hình Bảng điều khiển (`DashboardView`)
+- **Header**:
+  - Lời chào động theo giờ: `buổi sáng` (4h–11h), `buổi trưa` (11h–13h), `buổi chiều` (13h–18h), `buổi tối` (18h–23h), `buổi đêm` (còn lại).
+  - Dòng phụ đếm số công việc chưa hoàn thành (`status !== 'completed'`).
+  - Nút **Tạo mới** nổi bật màu `#C1272D`.
+- **Thanh công cụ (Toolbar)**:
+  - Ô tìm kiếm theo tiêu đề & mô tả ngắn.
+  - Dropdown lọc **Ưu tiên**: Tất cả / Cao / Trung bình / Thấp.
+  - Dropdown lọc **Trạng thái**: Tất cả / Chưa thực hiện / Đang thực hiện / Đã hoàn thành.
+  - Nút **Xóa công việc đã hoàn thành (N)** (chỉ hiện khi `completedCount > 0`).
+  - Nút **Xuất báo cáo công việc** (hiển thị spinner khi đang xuất `.docx`).
+- **Danh sách công việc dạng bảng 7 cột responsive**:
+  `grid-cols-[1.2fr_1.5fr_110px_130px_90px_110px_100px]`
+  1. **Tên công việc**: gạch ngang & làm mờ hàng khi `completed`.
+  2. **Nội dung công việc**: mô tả ngắn (cắt gọn 1 dòng) + link URL bấm mở tab mới (tự thêm `https://` nếu thiếu giao thức).
+  3. **Ngày kết thúc**: định dạng `dd/MM/yyyy` (hàm `safeFormatDate` chịu được chuỗi ISO, Date, number timestamp, Firestore Timestamp `{ seconds }` / `.toDate()`).
+  4. **Tiến trình**: `<select>` đổi trạng thái trực tiếp trên dòng (`pending` – Chưa làm / `in_progress` – Đang làm / `completed` – Hoàn thành) với màu nền thay đổi theo trạng thái; cập nhật lạc quan (optimistic UI) rồi lưu database.
+  5. **File**: hiển thị tối đa 5 nút icon tệp (ưu tiên `iconLink` từ Drive, fallback icon Lucide theo MIME type cho PDF, Word, Excel, PowerPoint, Image, Video, Audio, Archive, Code) + huy hiệu `+N` nếu nhiều hơn 5 file; bấm mở link xem.
+  6. **Thời hạn**: huy hiệu tính chênh lệch ngày với hôm nay (00:00:00):
+     - `completed`: **Đã xong** (xanh lá)
+     - Không có hạn: **K/H** (xám)
+     - `diffDays < 0`: **Trễ X ngày** (đỏ)
+     - `diffDays === 0`: **Hôm nay** (vàng cam)
+     - `diffDays > 0`: **Còn X ngày** (xanh dương)
+  7. **Thao tác**: nút **Xem chi tiết** (`Eye`) và nút **Xóa** (`Trash2`). **Ràng buộc an toàn**: nút Xóa chỉ hoạt động khi `task.status === 'completed'`, các trạng thái khác làm mờ & khóa (`cursor-not-allowed`) kèm tooltip giải thích.
+
+### 8.3. Thuật toán sắp xếp (`sortTasksByStatusAndDate`)
+- Ưu tiên theo trọng số trạng thái: **Chưa làm (1) → Đang làm (2) → Hoàn thành (3)**.
+- Trong cùng trạng thái: sắp xếp theo thời gian tăng dần (hạn gần nhất lên trước), lấy thứ tự fallback `dueDate → startDate → createdAt` (không có ngày đẩy xuống cuối `Infinity`).
+
+### 8.4. Modal Tạo công việc mới (`CreateTaskModal`)
+- Các trường nhập liệu:
+  - **Tiêu đề công việc** (bắt buộc)
+  - **Nội dung công việc** (mô tả ngắn, textarea 2 dòng)
+  - **Đường link liên kết (URL)**
+  - **Ngày bắt đầu** & **Ngày kết thúc** (mặc định ngày hôm nay `YYYY-MM-DD`)
+  - **Mức độ ưu tiên**: Thấp / Trung bình (mặc định) / Cao
+  - **File đính kèm**: cho phép chọn nhiều file (tối đa **10 file**), hiển thị danh sách pill có nút xóa từng file. Nếu chưa có Drive token, thử lấy token im lặng (`onRequestDriveAccess(false)`); khi bấm chọn file chủ động có thể gọi cấp quyền. Nếu không có token hoặc upload lỗi, tự động đọc sang `DataURL` (`fileId: local_...`) để **không bao giờ mất dữ liệu của người dùng**.
+  - **Ghi chú chi tiết (Markdown)** (textarea 4 dòng)
+  - **Tùy chọn Đồng bộ Google Lịch (`syncToCalendar`)**: checkbox cho phép tự động gọi `calendarService.createEvent()` ngay sau khi lưu công việc; nếu gặp lỗi 401 thì tự động yêu cầu cấp lại token và thử lại 1 lần.
+
+### 8.5. Modal Xem chi tiết (`ViewTaskModal`)
+- Hiển thị đầy đủ: Tên công việc, Nội dung công việc, Đường link (có thể bấm mở), Ngày bắt đầu & Ngày kết thúc, Huy hiệu Trạng thái & Ưu tiên, Ghi chú chi tiết (giữ nguyên xuống dòng `whitespace-pre-wrap`), và Danh sách tất cả file đính kèm (bấm mở tab mới).
+
+### 8.6. Modal Xác nhận xóa (`DeleteConfirmModal`)
+- Dùng chung cho cả xóa 1 công việc và xóa hàng loạt công việc đã hoàn thành (`all_completed`).
+- Cảnh báo rõ: toàn bộ file đính kèm trên Google Drive sẽ bị xóa vĩnh viễn.
+- Khi xác nhận: xóa lạc quan trên UI → xóa bản ghi khỏi Firestore/localStorage → lặp qua toàn bộ `attachments` không bắt đầu bằng `local_` để gọi `driveService.deleteFile()`.
+
+### 8.7. Màn hình Báo cáo & Thống kê (`ReportsView`)
+- Header kèm thời điểm cập nhật (`dd/MM/yyyy HH:mm`).
+- **4 thẻ KPI tổng quan**: Tổng công việc (`slate`), Đã hoàn thành (`emerald`), Đang thực hiện (`amber`), Chưa bắt đầu (`rose`).
+- **2 biểu đồ song song (`grid-cols-1 lg:grid-cols-2`)**:
+  1. **Biểu đồ tròn Donut (`PieChart`) – Tỷ lệ trạng thái công việc**: Hoàn thành (`#10b981`), Đang làm (`#f59e0b`), Chưa bắt đầu (`#64748b`), kèm chú giải hiển thị cả số lượng và phần trăm.
+  2. **Biểu đồ cột nhóm (`BarChart`) – Tiến độ 7 ngày gần nhất**: 7 ngày từ `subDays(today, 6)` đến hôm nay, so sánh cột **Tạo mới** (`#cbd5e1`) và **Đã xong** (`#C1272D`), trục Y số nguyên (`allowDecimals={false}`).
+
+### 8.8. Xuất báo cáo Word `.docx` (`handleExportDocx`) & CSV/TXT
+- **File Word khổ ngang (`PageOrientation.LANDSCAPE`)**, tên file: `Xuất báo cáo công việc.docx`:
+  - Bảng header 2 cột không viền: Tên cơ quan chủ quản / Đơn vị (cấu hình được, trái 45%) & Quốc hiệu - Tiêu ngữ (phải 55%).
+  - Tiêu đề: `BÁO CÁO CÔNG TÁC THÁNG {M}, NĂM {Y}`.
+  - Dòng phụ 3 cột không viền: Tên người dùng | Gmail | Thời gian xuất (`dd/MM/yyyy; HH:mm:ss`).
+  - **Mục I – Thống kê tổng quan tình hình công việc**: Bảng 4 cột (`TỔNG SỐ CÔNG VIỆC`, `ĐÃ HOÀN THÀNH`, `ĐANG THỰC HIỆN`, `CHƯA THỰC HIỆN`), header nền `#0F2C59` chữ trắng đậm.
+  - **Mục II – Danh sách báo cáo chi tiết công việc**: Bảng 6 cột (`STT`, `TÊN CÔNG VIỆC`, `NỘI DUNG CÔNG VIỆC`, `NGÀY KẾT THÚC`, `TIẾN TRÌNH`, `THỜI HẠN`), header nền `#C1272D` chữ trắng đậm, chia làm 2 phần có dòng tiêu đề gộp ô (`columnSpan: 5`):
+    - **A. CÔNG VIỆC ĐÃ THỰC HIỆN** (`TIẾN TRÌNH`: `100%`, `THỜI HẠN`: `Đã hoàn thành`).
+    - **B. PHƯƠNG HƯỚNG, NHIỆM VỤ CHO TUẦN/THÁNG TỚI** (gồm việc chưa làm và đang làm, tính chính xác `Trễ X ngày` / `Hôm nay` / `Còn X ngày` / `Chưa có hạn`).
+  - Hiển thị **Floating Export Progress Toast** góc dưới phải với thanh tiến trình `15% → 40% → 65% → 80% → 95% → 100%` và tự đóng sau 1.5s.
+- **Tiện ích xuất bổ sung**:
+  - `handleExportCSV`: UTF-8 kèm BOM (`\uFEFF`) để mở đúng tiếng Việt trong Excel, tên file `cong_viec_yyyyMMdd.csv`.
+  - `handleExportJobFile`: file văn bản thuần `.txt`, tên file `cong_viec_yyyyMMdd.txt`.
+
+---
+
+## 9. PHÂN HỆ 4: QUẢN LÝ VĂN BẢN ĐI & ĐẾN (`OfficialDocumentManagement.tsx`)
+
+### 9.1. Header dính trên cùng (Sticky Top Header)
+- Nút **Quay lại trang chủ (Lịch Việt)**, logo & tiêu đề **Quản Lý Văn Bản** kèm mô tả tự động phân loại theo năm trên Google Drive.
+- Nút **Xuất file Word thống kê** (xanh dương `blue-700`, khóa khi không có dữ liệu hoặc đang xuất).
+- Nút **Thêm văn bản lưu mới** (đỏ `#C1272D`).
+
+### 9.2. Banner kết nối Google Drive
+- Hiển thị badge trạng thái **Đã kết nối tự động** (xanh lá) hoặc **Chưa lưu token Drive** (vàng cam).
+- Nút **Kết nối Google Drive ngay** / **Kết nối lại Google Drive**: thử lấy token không popup trước (`onRequestDriveAccess(false)`), nếu chưa có mới mở popup cấp quyền 1 lần (`onRequestDriveAccess(true)`), sau đó gọi ngay `ensureDriveYearFolder(selectedYear)`.
+
+### 9.3. 4 Thẻ thống kê nhanh (dựa trên danh sách đã lọc)
+1. **TỔNG VĂN BẢN LƯU** (xám)
+2. **VĂN BẢN ĐẾN** (xanh dương, icon `ArrowDownLeft`)
+3. **VĂN BẢN ĐI** (đỏ/rose, icon `ArrowUpRight`)
+4. **FILE ĐÍNH KÈM** (xanh lá, tổng số file của tất cả văn bản đang hiển thị)
+
+### 9.4. Thanh lọc & tìm kiếm nâng cao
+- **Ô tìm kiếm toàn văn** (có nút `X` xóa nhanh): tìm không phân biệt hoa thường trên cả 4 trường: `docNumber`, `summary`, `source`, và tên mọi `attachments[].name`.
+- **Tab loại văn bản**: `Tất cả` | `Văn bản Đến` (nền xanh) | `Văn bản Đi` (nền `#C1272D`).
+- **Dropdown Năm lưu trữ** (`selectedYear`): mặc định năm hiện tại, tự sinh danh sách gồm năm hiện tại, 2 năm trước đó, cộng toàn bộ năm có trong dữ liệu thực tế (sắp xếp giảm dần), kèm lựa chọn **Tất cả các năm** (`all`).
+
+### 9.5. Bảng dữ liệu văn bản (`min-w-[950px]`) & Phân trang
+- Thanh tiêu đề bảng ghi rõ tổng số văn bản khớp bộ lọc và nhãn **File đính kèm hiển thị dạng chỉ xem (Read-only)**.
+- **7 cột**:
+  1. `STT` (tính chuẩn theo trang hiện tại: `(page - 1) * pageSize + index + 1`)
+  2. `LOẠI VĂN BẢN` (badge `Văn bản Đến` xanh hoặc `Văn bản Đi` đỏ)
+  3. `SỐ VĂN BẢN` (font monospace trong khung xám)
+  4. `NỘI DUNG TÓM TẮT` (cắt tối đa 2 dòng có tooltip, kèm ngày `vi-VN` và nhãn `Năm YYYY`)
+  5. `NGUỒN VĂN BẢN` (icon tòa nhà + truncate có tooltip)
+  6. `FILE ĐÍNH KÈM` (danh sách badge chỉ đọc phân loại màu & nhãn theo đuôi file: `PDF` đỏ, `WORD` xanh dương, `EXCEL` xanh lá, `ẢNH` tím, `NÉN` vàng cam, `FILE` xám; bấm mở modal xem chi tiết)
+  7. `THAO TÁC`: nút **Xem chi tiết** (`Eye`) và **Xóa văn bản** (`Trash2`).
+- **Thuật toán sắp xếp (`sortOfficialDocuments`)**:
+  - Mới nhất đến cũ nhất theo `releaseDate`; nếu bằng nhau thì so theo `createdAt` giảm dần; tiếp theo so `id` giảm dần. Hỗ trợ parse số timestamp, chuỗi ngày và Firestore Timestamp `{ seconds }`.
+- **Phân trang cuối bảng**:
+  - Hiển thị `Hiển thị X - Y trên tổng số Z văn bản`.
+  - Dropdown kích thước trang: **`20` | `40` | `50` | `Tất cả`** (mặc định `20`).
+  - Nút **Trang trước / Trang sau** kèm `Trang hiện tại / Tổng số trang`.
+  - Tự động reset về trang 1 mỗi khi đổi `searchQuery`, `typeFilter`, `selectedYear`, hoặc `pageSize`.
+
+### 9.6. Modal Thêm Văn Bản Lưu Mới
+- Nút chuyển 2 cột trực quan chọn **VĂN BẢN ĐẾN** / **VĂN BẢN ĐI**.
+- Các trường bắt buộc: **Số văn bản**, **Ngày nhận / Ngày ban hành** (mặc định hôm nay, nhãn tự đổi theo loại văn bản), **Nguồn văn bản / Cơ quan phát hành** (placeholder gợi ý phù hợp với Đến/Đi), **Nội dung tóm tắt**.
+- Hộp thông báo thư mục đích tự động trên Drive: `Quản lý văn bản/{Năm trích từ releaseDate}`.
+- Vùng chọn nhiều file (`accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.zip,.rar"`), liệt kê file đã chọn kèm icon loại file, dung lượng (MB) và nút gỡ từng file.
+- Tiến trình lưu trực quan (`saveStatusMsg`): thông báo từng bước tạo thư mục năm → tải từng file `(i/n)` lên Google Drive → ghi database. Nếu chưa có Drive token hoặc file lỗi upload thì tự động chuyển đổi sang `DataURL` cục bộ (`id: local_...`) để lưu không gián đoạn.
+
+### 9.7. Modal Xem Chi Tiết (Read-Only)
+- Header nền tối `slate-900` hiển thị badge loại văn bản & số văn bản.
+- Hiển thị đầy đủ trích yếu, nguồn/cơ quan, ngày, năm lưu trữ.
+- Cảnh báo chế độ bảo mật: file đính kèm chỉ cho phép **xem/đọc**, không chỉnh sửa trực tiếp.
+- Danh sách từng file kèm icon, loại, dung lượng (MB):
+  - Có `webViewLink`: nút **Xem trên Drive** mở tab mới (`rel="noopener noreferrer"`).
+  - Có `dataUrl`: nút **Tải file** (`download={file.name}`).
+
+### 9.8. Modal Xác nhận xóa văn bản
+- Xác nhận rõ việc xóa cả bản ghi và **tự động xóa toàn bộ file đính kèm liên quan trên Google Drive** (dùng `att.driveFileId` hoặc `att.id` không có tiền tố `local_`).
+
+### 9.9. Xuất file Word `.docx` thống kê (`handleExportWordReport`)
+- **Khổ ngang (`PageOrientation.LANDSCAPE`)**, tên file: `Thong_Ke_Van_Ban_{Năm | Tat_Ca}.docx`.
+- Tiêu đề đỏ `#C1272D`: `BẢNG THỐNG KÊ VĂN BẢN ĐI VÀ ĐẾN {NĂM X | TẤT CẢ CÁC NĂM}`.
+- Dòng phụ: `Thời điểm xuất báo cáo: ... | Tổng số văn bản: ...`.
+- **Bảng 8 cột** (xuất theo toàn bộ `filteredDocuments`, KHÔNG bị giới hạn bởi trang hiện tại):
+  1. `STT` (4%)
+  2. `LOẠI VĂN BẢN` (12% – chữ đậm xanh `#1E40AF` cho Đến, đỏ `#991B1B` cho Đi)
+  3. `SỐ VĂN BẢN` (12% – in đậm)
+  4. `NGÀY TẠO` (10% – hiển thị `releaseDate` định dạng `vi-VN`)
+  5. `NĂM` (6%)
+  6. `NỘI DUNG TÓM TẮT` (28%)
+  7. `NGUỒN VĂN BẢN` (13%)
+  8. `FILE ĐÍNH KÈM` (15% – liệt kê từng file trên một dòng theo dạng `[EXT] tên_file` kèm icon phân loại; nếu trống ghi `Không có file` in nghiêng xám).
+
+---
+
+## 10. XỬ LÝ NGOẠI LỆ & TIÊU CHÍ NGHIỆM THU
+1. **Lịch Việt & Lịch Khmer chính xác, không lỗi CORS**: Tra cứu đúng ngày Dương/Âm Việt Nam (UTC+7) và Lịch Khmer chuẩn Chankitek cho cả năm thường và năm nhuận (Adhikameas / Adhikavereak), hiển thị đẹp font chữ Khmer (`Noto Sans Khmer` từ Google Fonts).
+2. Không crash nếu dữ liệu ngày thiếu/sai định dạng (`safeFormatDate` / `getDocumentDateValue` có `try/catch`).
+3. Không bao giờ mất dữ liệu đính kèm khi người dùng chưa kết nối Google Drive (fallback DataURL hoạt động xuyên suốt).
+4. Không phát sinh lỗi Firestore `Missing or insufficient permissions` khi chưa đăng nhập hoặc trước khi Firebase Auth khôi phục xong phiên.
+5. Khi xóa công việc/văn bản có file Drive, xóa sạch đồng bộ cả database lẫn file trên Drive; không cố gọi API xóa với file có `local_`.
+6. Xuất báo cáo Word `.docx` hiển thị chuẩn tiếng Việt, đúng khổ ngang, đúng số liệu và thứ tự sắp xếp hiện tại.
+7. Giao diện không chứa console error, TypeScript pass `tsc --noEmit` và build thành công `npm run build`.
