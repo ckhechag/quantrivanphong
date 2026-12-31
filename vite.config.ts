@@ -5,8 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const isVercel = Boolean(process.env.VERCEL);
   return {
-    base: './',
+    base: isVercel ? '/' : './',
+    build: {
+      outDir: 'dist',
+    },
     plugins: [
       react(),
       tailwindcss(),

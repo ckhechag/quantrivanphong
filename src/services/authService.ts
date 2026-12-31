@@ -66,6 +66,9 @@ function getFirebaseErrorCode(err: unknown): string {
   }
   const msg = err instanceof Error ? err.message : String(err || '');
   if (msg.includes('auth/configuration-not-found')) return 'auth/configuration-not-found';
+  if (msg.includes('auth/unauthorized-domain')) return 'auth/unauthorized-domain';
+  if (msg.includes('auth/popup-blocked')) return 'auth/popup-blocked';
+  if (msg.includes('auth/cancelled-popup-request')) return 'auth/cancelled-popup-request';
   if (msg.includes('auth/invalid-credential')) return 'auth/invalid-credential';
   return '';
 }

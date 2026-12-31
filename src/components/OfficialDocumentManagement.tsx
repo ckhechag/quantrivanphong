@@ -35,7 +35,6 @@ import {
   getVietnamTodayISO,
   sortOfficialDocuments,
 } from '../utils/dateUtils';
-import { exportOfficialDocsDocx } from '../utils/wordExport';
 import { driveService } from '../services/driveService';
 import { FileIcon } from './FileIcon';
 
@@ -156,6 +155,7 @@ export const OfficialDocumentManagement: React.FC<OfficialDocumentManagementProp
     if (filteredDocuments.length === 0 || isExportingWord) return;
     setIsExportingWord(true);
     try {
+      const { exportOfficialDocsDocx } = await import('../utils/wordExport');
       await exportOfficialDocsDocx(filteredDocuments, selectedYear);
       onNotify('Đã xuất bảng thống kê Word (.docx) thành công!', 'success');
     } catch (err) {

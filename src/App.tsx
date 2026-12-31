@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   TrendingUp,
@@ -19,6 +19,7 @@ import {
   Square,
   X as XIcon,
   ShieldAlert,
+  ShieldCheck,
   Loader2,
 } from 'lucide-react';
 import { AppModule, OfficialDocument, Task, User } from './types';
@@ -54,39 +55,49 @@ import { driveService } from './services/driveService';
 import { KhmerCalendar } from './components/KhmerCalendar';
 import { WorkProgressKPI } from './components/WorkProgressKPI';
 import { KpiPopupNotification } from './components/KpiPopupNotification';
-import { TaskManagement } from './components/TaskManagement';
-import { OfficialDocumentManagement } from './components/OfficialDocumentManagement';
-import { UpdateModal } from './components/UpdateModal';
 import { UpdateToast } from './components/UpdateToast';
 import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
-import { GoogleOAuthSettingsModal } from './components/GoogleOAuthSettingsModal';
+import { UnauthorizedDomainModal } from './components/UnauthorizedDomainModal';
+import { PwaInstallBanner, PwaInstallButton } from './components/PwaInstallPrompt';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { KpiDataProvider, useKpiData } from './context/KpiDataContext';
 import { JustUpdatedInfo, UpdaterStatusPayload } from './electron';
 import {
-  KpiAccount,
-  KpiAssignment,
   KpiNotification,
-  KpiRole,
   RevokedAccountRecord,
-  SystemRole,
 } from './types/kpi';
 import {
   checkIfEmailRevoked,
   forceWipeLocalUserData,
-  getKpiAccountByEmail,
-  isPrincipalAdminEmail,
   isSystemAdminEmail,
   markAllKpiNotificationsRead,
-  markKpiAccountActivated,
   markKpiNotificationRead,
   normalizeEmail,
-  resolveSystemRole,
-  subscribeKpiAccounts,
-  subscribeKpiAssignments,
-  subscribeKpiNotifications,
   subscribeRevokedAccount,
-  subscribeRevokedAdmins,
 } from './services/kpiService';
+
+const LazyTaskManagement = React.lazy(() =>
+  import('./components/TaskManagement').then((m) => ({ default: m.TaskManagement }))
+);
+const LazyOfficialDocumentManagement = React.lazy(() =>
+  import('./components/OfficialDocumentManagement').then((m) => ({
+    default: m.OfficialDocumentManagement,
+  }))
+);
+const LazyUpdateModal = React.lazy(() =>
+  import('./components/UpdateModal').then((m) => ({ default: m.UpdateModal }))
+);
+const LazyGoogleOAuthSettingsModal = React.lazy(() =>
+  import('./components/GoogleOAuthSettingsModal').then((m) => ({
+    default: m.GoogleOAuthSettingsModal,
+  }))
+);
+
+const ModuleLoadingFallback: React.FC = () => (
+  <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs font-medium text-slate-500">
+    Đang mở phân hệ...
+  </div>
+);
 
 const GUEST_USER: User = {
   id: 'guest',
@@ -136,11 +147,35 @@ const GoogleLogoSvg = () => (
   </svg>
 );
 
-function MyWorkApp() {
+interface MyWorkAppProps {
+  user: User;
+  setUser: React.Dispatch<React.SetStateAction<User>>;
+  isAuthenticated: boolean;
+  setIsAuthenticated: React.Dispatch<React.SetStateAction<boolean>>;
+  revokedLockRecord: RevokedAccountRecord | null;
+  setRevokedLockRecord: React.Dispatch<React.SetStateAction<RevokedAccountRecord | null>>;
+  deduplicateToast: (
+    message: string,
+    type?: 'success' | 'error' | 'info',
+    action?: { label: string; onClick: () => void }
+  ) => void;
+  toasts: ToastItem[];
+  setToasts: React.Dispatch<React.SetStateAction<ToastItem[]>>;
+}
+
+function MyWorkAppContent({
+  user,
+  setUser,
+  isAuthenticated,
+  setIsAuthenticated,
+  revokedLockRecord,
+  setRevokedLockRecord,
+  deduplicateToast,
+  toasts,
+  setToasts,
+}: MyWorkAppProps) {
   const [activeModule, setActiveModule] = useState<AppModule>('kpi');
 
-  const [user, setUser] = useState<User>(GUEST_USER);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [hasDriveToken, setHasDriveToken] = useState(false);
   const [grantedScopes, setGrantedScopes] = useState<string[]>([]);
   const [firebaseSynced, setFirebaseSynced] = useState(true);
@@ -150,6 +185,7 @@ function MyWorkApp() {
   const [showAuthWaiting, setShowAuthWaiting] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [showOAuthSettings, setShowOAuthSettings] = useState(false);
+  const [showUnauthorizedDomain, setShowUnauthorizedDomain] = useState(false);
   const desktopSessionActiveRef = useRef(false);
 
   const isTauri = isTauriRuntime();
@@ -159,7 +195,6 @@ function MyWorkApp() {
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [documents, setDocuments] = useState<OfficialDocument[]>([]);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
@@ -173,92 +208,32 @@ function MyWorkApp() {
     currentVersion: '1.0.0',
   });
 
-  // KPI School Progress & Targeted Notification State
-  const [kpiAccount, setKpiAccount] = useState<KpiAccount | null>(null);
-  const [kpiRole, setKpiRole] = useState<KpiRole | null>(null);
-  const [kpiAccounts, setKpiAccounts] = useState<KpiAccount[]>([]);
-  const [kpiAssignments, setKpiAssignments] = useState<KpiAssignment[]>([]);
-  const [kpiNotifications, setKpiNotifications] = useState<KpiNotification[]>([]);
-  const [revokedAdmins, setRevokedAdmins] = useState<RevokedAccountRecord[]>([]);
-  const [revokedLockRecord, setRevokedLockRecord] = useState<RevokedAccountRecord | null>(null);
-  const [isLoadingKpi, setIsLoadingKpi] = useState(false);
-  const [kpiRefreshTick, setKpiRefreshTick] = useState(0);
+  // KPI state provided by keep-alive KpiDataProvider (zero reload on tab switch)
+  const {
+    kpiAccount,
+    kpiRole,
+    systemRole,
+    kpiAccounts,
+    kpiAssignments,
+    kpiNotifications,
+    revokedAdmins,
+    isInitialLoading: isLoadingKpi,
+    isSyncing: isSyncingKpi,
+    syncNotice: kpiSyncNotice,
+    clearSyncNotice: clearKpiSyncNotice,
+    refreshKpiRole,
+    resetKpiState,
+  } = useKpiData();
+
   const [showNotifDropdown, setShowNotifDropdown] = useState(false);
   const [dismissedPopupIds, setDismissedPopupIds] = useState<Set<string>>(() => new Set());
   const [focusAssignmentId, setFocusAssignmentId] = useState<string | null>(null);
+  const [openSystemAdminTick, setOpenSystemAdminTick] = useState(0);
   const notifDropdownRef = useRef<HTMLDivElement | null>(null);
-  const initialNotifLoadedRef = useRef(false);
-  const seenNativeNotifIdsRef = useRef<Set<string>>(new Set());
 
-  const systemRole: SystemRole | null = isAuthenticated
-    ? resolveSystemRole(user.email, kpiAccount)
-    : null;
-
-  const toastTimersRef = useRef<Map<number, number>>(new Map());
-
-  useEffect(() => {
-    const timers = toastTimersRef.current;
-    return () => {
-      timers.forEach((timerId) => window.clearTimeout(timerId));
-      timers.clear();
-    };
-  }, []);
-
-  const deduplicateToast = useCallback(
-    (
-      message: string,
-      type: 'success' | 'error' | 'info' = 'info',
-      action?: { label: string; onClick: () => void }
-    ) => {
-      const duration = action ? 8000 : 3800;
-      const normalizedMsg = message.trim();
-
-      setToasts((prev) => {
-        const existing = prev.find(
-          (t) => t.message === normalizedMsg && t.type === type
-        );
-        if (existing) {
-          const oldTimer = toastTimersRef.current.get(existing.id);
-          if (oldTimer) {
-            window.clearTimeout(oldTimer);
-          }
-          const newTimer = window.setTimeout(() => {
-            toastTimersRef.current.delete(existing.id);
-            setToasts((curr) => curr.filter((t) => t.id !== existing.id));
-          }, duration);
-          toastTimersRef.current.set(existing.id, newTimer);
-          return prev.map((t) =>
-            t.id === existing.id
-              ? {
-                  ...t,
-                  actionLabel: action?.label ?? t.actionLabel,
-                  onAction: action?.onClick ?? t.onAction,
-                }
-              : t
-          );
-        }
-
-        const id = Date.now() + Math.floor(Math.random() * 1000);
-        const timerId = window.setTimeout(() => {
-          toastTimersRef.current.delete(id);
-          setToasts((curr) => curr.filter((t) => t.id !== id));
-        }, duration);
-        toastTimersRef.current.set(id, timerId);
-
-        return [
-          ...prev.slice(-3),
-          {
-            id,
-            message: normalizedMsg,
-            type,
-            actionLabel: action?.label,
-            onAction: action?.onClick,
-          },
-        ];
-      });
-    },
-    []
-  );
+  const activeManagedAdminsCount = kpiAccounts.filter(
+    (a) => a.role === 'admin' && a.isActive !== false && !isSystemAdminEmail(a.email)
+  ).length;
 
   const notify = deduplicateToast;
 
@@ -352,12 +327,25 @@ function MyWorkApp() {
     };
   }, [notify]);
 
-  // Handle Drive token invalidation (401/403)
+  const requestDriveRefreshRef = useRef<((scope: string) => Promise<string | null>) | null>(null);
+
+  // Handle Drive token invalidation (401/403) with 1-tap Web/Desktop refresh without losing form data
   useEffect(() => {
     driveService.setDriveTokenInvalidHandler(() => {
       clearAccessToken();
       setHasDriveToken(false);
-      notify('Phiên kết nối Google Drive đã hết hạn. Vui lòng kết nối lại khi cần tải tệp.', 'info');
+      notify(
+        'Phiên kết nối Google Drive đã hết hạn. Dữ liệu biểu mẫu của bạn vẫn được giữ nguyên.',
+        'info',
+        {
+          label: 'Làm mới phiên Drive (1 chạm)',
+          onClick: () => {
+            if (requestDriveRefreshRef.current) {
+              void requestDriveRefreshRef.current(DRIVE_FILE_SCOPE);
+            }
+          },
+        }
+      );
     });
     return () => driveService.setDriveTokenInvalidHandler(null);
   }, [notify]);
@@ -423,119 +411,7 @@ function MyWorkApp() {
     };
   }, [user.id]);
 
-  // Resolve KPI role (Admin / User / Unregistered) when signed-in Google account changes
-  useEffect(() => {
-    if (!isAuthenticated || !user.email) {
-      setKpiAccount(null);
-      setKpiRole(null);
-      setKpiAccounts([]);
-      setKpiAssignments([]);
-      setKpiNotifications([]);
-      setIsLoadingKpi(false);
-      initialNotifLoadedRef.current = false;
-      seenNativeNotifIdsRef.current.clear();
-      return;
-    }
-
-    let cancelled = false;
-    setIsLoadingKpi(true);
-    const cleanEmail = normalizeEmail(user.email);
-
-    void (async () => {
-      try {
-        const accountDoc = await getKpiAccountByEmail(user, cleanEmail);
-        if (cancelled) return;
-        if (accountDoc) {
-          setKpiAccount(accountDoc);
-          const resolvedRole: KpiRole =
-            accountDoc.role === 'admin' || isPrincipalAdminEmail(cleanEmail)
-              ? 'admin'
-              : 'user';
-          setKpiRole(resolvedRole);
-          void markKpiAccountActivated(user, accountDoc);
-        } else if (isPrincipalAdminEmail(cleanEmail)) {
-          setKpiAccount(null);
-          setKpiRole('admin');
-        } else {
-          setKpiAccount(null);
-          setKpiRole(null);
-        }
-      } catch {
-        if (!cancelled) {
-          if (isPrincipalAdminEmail(cleanEmail)) {
-            setKpiRole('admin');
-          } else {
-            setKpiRole(null);
-          }
-        }
-      } finally {
-        if (!cancelled) setIsLoadingKpi(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isAuthenticated, user.id, user.email, kpiRefreshTick]);
-
-  // Real-time Firestore listeners for KPI accounts, assignments, and targeted notifications
-  useEffect(() => {
-    if (!isAuthenticated || !user.email || !kpiRole) return;
-    if (kpiAccount && !kpiAccount.isActive) return;
-
-    const isAdmin = kpiRole === 'admin';
-    const cleanEmail = normalizeEmail(user.email);
-
-    const unsubAccounts = subscribeKpiAccounts(user, isAdmin, (list) => {
-      setKpiAccounts(list);
-      const mine = list.find((a) => normalizeEmail(a.email) === cleanEmail);
-      if (mine) {
-        setKpiAccount(mine);
-      }
-    });
-
-    const unsubAssignments = subscribeKpiAssignments(user, isAdmin, (list) => {
-      setKpiAssignments(list);
-    });
-
-    const unsubNotifications = subscribeKpiNotifications(user, (list) => {
-      const strictMine = list.filter((n) => normalizeEmail(n.recipientEmail) === cleanEmail);
-      setKpiNotifications(strictMine);
-
-      // Fire native Windows desktop toast only for newly arriving unread notifications
-      const unread = strictMine.filter((n) => !n.isRead);
-      if (!initialNotifLoadedRef.current) {
-        initialNotifLoadedRef.current = true;
-        unread.forEach((n) => seenNativeNotifIdsRef.current.add(n.id));
-      } else if (window.electronAPI?.notification?.show) {
-        for (const n of unread) {
-          if (!seenNativeNotifIdsRef.current.has(n.id)) {
-            seenNativeNotifIdsRef.current.add(n.id);
-            void window.electronAPI.notification.show({
-              title: `MY WORK · ${n.assignmentTitle}`,
-              body: n.message,
-              assignmentId: n.assignmentId,
-              notificationId: n.id,
-            });
-          }
-        }
-      }
-    });
-
-    const unsubRevokedList =
-      systemRole === 'system_admin'
-        ? subscribeRevokedAdmins(user, (list) => setRevokedAdmins(list))
-        : () => setRevokedAdmins([]);
-
-    return () => {
-      unsubAccounts();
-      unsubAssignments();
-      unsubNotifications();
-      unsubRevokedList();
-    };
-  }, [isAuthenticated, user.id, user.email, kpiRole, systemRole, kpiAccount?.isActive]);
-
-  // Real-time revocation lockout guard: immediately wipe local data & sign out if revoked
+  // Clear local user workspace when revoked in real time (KPI role & listeners run in KpiDataProvider)
   useEffect(() => {
     if (!isAuthenticated || !user.email) return;
     const cleanEmail = normalizeEmail(user.email);
@@ -546,16 +422,13 @@ function MyWorkApp() {
       desktopSessionActiveRef.current = false;
       setTasks([]);
       setDocuments([]);
-      setKpiAccount(null);
-      setKpiRole(null);
-      setKpiAccounts([]);
-      setKpiAssignments([]);
-      setKpiNotifications([]);
+      resetKpiState();
       setRevokedLockRecord(rec);
       setIsAuthenticated(false);
       setUser(GUEST_USER);
       setHasDriveToken(false);
       setGrantedScopes([]);
+      clearAccessToken();
       void signOutGoogleDualMode().catch(() => {});
     };
 
@@ -570,7 +443,17 @@ function MyWorkApp() {
       unsubSelf();
       unsubTenant();
     };
-  }, [isAuthenticated, user.id, user.email, kpiAccount?.role, kpiAccount?.tenantAdminEmail]);
+  }, [
+    isAuthenticated,
+    user.id,
+    user.email,
+    kpiAccount?.role,
+    kpiAccount?.tenantAdminEmail,
+    resetKpiState,
+    setIsAuthenticated,
+    setRevokedLockRecord,
+    setUser,
+  ]);
 
   // Listen to Electron native notification click events
   useEffect(() => {
@@ -641,14 +524,19 @@ function MyWorkApp() {
           ? String((err as { code?: unknown }).code || '')
           : '';
 
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      if (code === 'auth/popup-closed-by-user') {
         notify('Bạn đã đóng cửa sổ đăng nhập Google trước khi hoàn tất.', 'info');
+        return;
+      }
+
+      if (code === 'auth/cancelled-popup-request') {
+        notify('Cửa sổ đăng nhập trước đó đã bị hủy do có yêu cầu mới. Vui lòng thử bấm lại một lần.', 'info');
         return;
       }
 
       if (code === 'auth/popup-blocked') {
         notify(
-          'Trình duyệt đã chặn cửa sổ bật lên đăng nhập Google. Vui lòng cho phép pop-up rồi thử lại.',
+          'Trình duyệt đã chặn pop-up đăng nhập Google. Hãy bấm biểu tượng pop-up bị chặn trên thanh địa chỉ, chọn "Luôn cho phép" rồi thử lại.',
           'error'
         );
         return;
@@ -666,10 +554,13 @@ function MyWorkApp() {
       }
 
       if (code === 'auth/unauthorized-domain') {
-        notify(
-          'Tên miền hiện tại chưa được cấp phép trong Firebase Authentication (Authorized domains).',
-          'error'
-        );
+        if (isDesktopRuntime()) {
+          // Desktop App uses Rust OAuth + signInWithCredential and never requires Authorized domains
+          setFirebaseSynced(false);
+          setFirebaseSyncWarning(FIREBASE_DESKTOP_SYNC_WARNING);
+          return;
+        }
+        setShowUnauthorizedDomain(true);
         return;
       }
 
@@ -728,7 +619,10 @@ function MyWorkApp() {
           setRevokedLockRecord(revoked);
           setIsAuthenticated(false);
           setUser(GUEST_USER);
-          notify('Tài khoản này đã bị Quản trị Hệ thống khóa hoặc xóa vĩnh viễn.', 'error');
+          notify(
+            'Tài khoản Admin của bạn đã bị Chủ sở hữu hệ thống khóa/xóa. Toàn bộ dữ liệu đã được xóa vĩnh viễn và không thể đăng nhập.',
+            'error'
+          );
           return null;
         }
       }
@@ -809,6 +703,10 @@ function MyWorkApp() {
     },
     [handleAuthError, notify]
   );
+
+  useEffect(() => {
+    requestDriveRefreshRef.current = handleRequestScope;
+  }, [handleRequestScope]);
 
   const handleRequestDriveAccess = useCallback(
     async (interactive: boolean, requiredScope: string = DRIVE_FILE_SCOPE): Promise<string | null> => {
@@ -1063,7 +961,7 @@ function MyWorkApp() {
 
   return (
     <div
-      className={`min-h-screen flex flex-col bg-[#F4F6F9] text-slate-900 ${
+      className={`min-h-[100dvh] w-full max-w-full overflow-x-hidden flex flex-col bg-[#F4F6F9] text-slate-900 ${
         isWindowsElectron ? 'windows-electron' : ''
       }`}
     >
@@ -1155,8 +1053,8 @@ function MyWorkApp() {
       {/* Sticky Top Navigation Header */}
       <header
         className={`sticky ${
-          isWindowsElectron ? 'top-10' : 'top-0'
-        } z-30 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-3 ${
+          isWindowsElectron ? 'top-10 h-16' : 'top-0 min-h-16 pt-[env(safe-area-inset-top)]'
+        } z-30 w-full max-w-full min-w-0 bg-white border-b border-slate-200 px-2.5 sm:px-5 xl:px-6 flex items-center justify-between gap-1.5 sm:gap-2 ${
           isWindowsElectron ? 'app-drag-region' : ''
         }`}
       >
@@ -1164,20 +1062,23 @@ function MyWorkApp() {
         <button
           type="button"
           onClick={() => navigateTo('kpi')}
-          className="app-no-drag flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left group"
+          className="app-no-drag flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 text-left group"
         >
           <img
             src="./logo.png"
             alt="Logo MY WORK"
-            className="w-9 h-9 rounded-xl object-contain bg-white p-0.5 shadow-sm border border-slate-200/80 group-hover:scale-[1.03] transition-transform"
+            className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-contain bg-white p-0.5 shadow-sm border border-slate-200/80 group-hover:scale-[1.03] transition-transform"
           />
-          <span className="text-lg font-extrabold tracking-tight text-slate-900">
+          <span className="text-sm sm:text-lg font-extrabold tracking-tight text-slate-900">
             MY WORK
           </span>
         </button>
 
         {/* Wide Window (>= 960px): 4 Module Navigation Tabs inline in Header */}
-        <nav aria-label="Điều hướng 4 phân hệ" className="app-no-drag hidden min-[960px]:flex items-center gap-1">
+        <nav
+          aria-label="Điều hướng 4 phân hệ"
+          className="app-no-drag hidden min-[960px]:flex items-center gap-1 min-w-0"
+        >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
@@ -1193,15 +1094,15 @@ function MyWorkApp() {
                     ? `${item.label} — Đăng nhập Google để tự động đồng bộ Drive & Lịch`
                     : item.label
                 }
-                className={`relative inline-flex items-center gap-1.5 xl:gap-2 px-2.5 xl:px-3.5 py-2 rounded-lg text-[13px] xl:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative inline-flex items-center gap-1.5 px-2.5 2xl:px-3.5 py-2 rounded-lg text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
                   isActive
                     ? 'text-[#C1272D] bg-red-50'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span className="xl:hidden">{item.shortLabel}</span>
-                <span className="hidden xl:inline">{item.label}</span>
+                <span className="2xl:hidden">{item.shortLabel}</span>
+                <span className="hidden 2xl:inline">{item.label}</span>
                 {needsSignInDot && (
                   <span
                     aria-hidden="true"
@@ -1212,7 +1113,7 @@ function MyWorkApp() {
                   <motion.span
                     layoutId="activeNavUnderline"
                     className="absolute bottom-0 left-3 right-3 h-0.5 bg-[#C1272D] rounded-full"
-                    transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                    transition={{ duration: 0.15 }}
                   />
                 )}
               </button>
@@ -1221,7 +1122,10 @@ function MyWorkApp() {
         </nav>
 
         {/* Right Account, Update & Drive Status */}
-        <div className="app-no-drag flex items-center gap-2 shrink-0">
+        <div className="app-no-drag flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0 min-w-0">
+          {/* Web/PWA Install Button (hidden on Desktop & standalone) */}
+          <PwaInstallButton />
+
           {/* Update Button */}
           <button
             type="button"
@@ -1235,7 +1139,7 @@ function MyWorkApp() {
                 ? 'Chưa đọc được gói cập nhật từ GitHub (kho có thể đang Private)'
                 : `Phiên bản ${updaterStatus.currentWebVersion || `v${updaterStatus.currentVersion}`} — Kiểm tra cập nhật`
             }
-            className={`relative inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`relative inline-flex items-center gap-1 p-1.5 sm:px-2 sm:py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               hasPendingUpdate
                 ? 'bg-red-50 border-red-200 text-[#C1272D] hover:bg-red-100'
                 : isRepoUnreachable
@@ -1250,14 +1154,14 @@ function MyWorkApp() {
             ) : (
               <RefreshCw className="w-3.5 h-3.5" />
             )}
-            <span className="hidden xl:inline">
+            <span className="hidden 2xl:inline">
               {hasFeatureUpdate
                 ? 'Có tính năng mới'
                 : hasPendingUpdate
                 ? 'Có bản mới'
                 : 'Cập nhật'}
             </span>
-            <span className="text-[11px] font-mono tabular-nums opacity-80">
+            <span className="hidden sm:inline text-[11px] font-mono tabular-nums opacity-80">
               v{updaterStatus.currentVersion}
             </span>
             {hasPendingUpdate && (
@@ -1286,7 +1190,7 @@ function MyWorkApp() {
                     : 'Thông báo tiến độ công việc & KPI'
                 }
                 aria-label="Thông báo tiến độ công việc"
-                className={`relative p-2 rounded-lg border transition-colors shrink-0 ${
+                className={`relative p-1.5 sm:p-2 rounded-lg border transition-colors shrink-0 ${
                   unreadKpiNotifications.length > 0
                     ? 'border-red-200 bg-red-50 text-[#C1272D] hover:bg-red-100'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -1301,7 +1205,7 @@ function MyWorkApp() {
               </button>
 
               {showNotifDropdown && (
-                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden z-50">
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-1rem)] bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden z-50">
                   <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
                     <span className="text-xs font-bold text-slate-900">
                       Thông báo KPI ({unreadKpiNotifications.length} chưa đọc)
@@ -1356,24 +1260,45 @@ function MyWorkApp() {
             </div>
           )}
 
+          {/* Prominent System Admin Button (ONLY visible for ckhechag@gmail.com / system_admin) */}
+          {isAuthenticated && systemRole === 'system_admin' && (
+            <button
+              type="button"
+              onClick={() => {
+                navigateTo('kpi');
+                setOpenSystemAdminTick((t) => t + 1);
+              }}
+              title="Quản trị tài khoản admin — Cấp quyền, khóa và xóa tài khoản Hiệu trưởng"
+              aria-label="Quản trị tài khoản admin"
+              className="inline-flex items-center gap-1 sm:gap-1.5 px-1.5 sm:px-2.5 py-1.5 rounded-lg bg-[#C1272D] hover:bg-[#A02025] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap shrink-0"
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline min-[1180px]:hidden">Quản trị</span>
+              <span className="hidden min-[1180px]:inline">Quản trị tài khoản admin</span>
+              <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-white/20 text-white text-[10px] font-bold font-mono tabular-nums">
+                {activeManagedAdminsCount}
+              </span>
+            </button>
+          )}
+
           {/* Google OAuth Settings Button */}
           <button
             type="button"
             onClick={() => setShowOAuthSettings(true)}
             title="Cài đặt kết nối Google (OAuth Desktop / tệp JSON)"
             aria-label="Cài đặt kết nối Google"
-            className="p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-[#C1272D] transition-colors shrink-0"
+            className="p-1.5 sm:p-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-[#C1272D] transition-colors shrink-0"
           >
             <Settings className="w-4 h-4" />
           </button>
 
           {isAuthenticated ? (
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-0.5 sm:gap-1.5 min-w-0 shrink-0">
               <button
                 type="button"
                 onClick={() => setShowPrivacyModal(true)}
-                title="Đã đăng nhập Google — Xem quyền riêng tư & kết nối"
-                className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-slate-100 transition-colors text-left"
+                title={`${user.name} (${user.email}) — Xem quyền riêng tư & kết nối`}
+                className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-slate-100 transition-colors text-left min-w-0 max-w-[165px]"
               >
                 <div className="relative shrink-0">
                   {user.picture ? (
@@ -1393,13 +1318,27 @@ function MyWorkApp() {
                     className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white"
                   />
                 </div>
-                <div className="hidden md:block text-left max-w-[140px]">
+                <div className="hidden md:block text-left min-w-0 flex-1">
                   <p className="text-xs font-bold text-slate-900 truncate leading-tight">
                     {user.name}
                   </p>
-                  <p className="text-[11px] text-slate-500 truncate leading-tight">
-                    {user.email}
-                  </p>
+                  {systemRole === 'system_admin' ? (
+                    <p className="text-[10px] font-bold text-[#C1272D] truncate leading-tight">
+                      Admin hệ thống (Chủ sở hữu)
+                    </p>
+                  ) : systemRole === 'admin' ? (
+                    <p className="text-[10px] font-semibold text-blue-700 truncate leading-tight">
+                      Hiệu trưởng (Admin)
+                    </p>
+                  ) : systemRole === 'user' ? (
+                    <p className="text-[10px] font-medium text-emerald-700 truncate leading-tight">
+                      Cán bộ / Giáo viên
+                    </p>
+                  ) : (
+                    <p className="text-[11px] text-slate-500 truncate leading-tight">
+                      {user.email}
+                    </p>
+                  )}
                 </div>
               </button>
 
@@ -1407,7 +1346,7 @@ function MyWorkApp() {
                 type="button"
                 onClick={handleSignOut}
                 title="Ngắt kết nối & Đăng xuất an toàn"
-                className="p-2 rounded-lg text-slate-500 hover:text-[#C1272D] hover:bg-red-50 transition-colors shrink-0"
+                className="p-1.5 sm:p-2 rounded-lg text-slate-500 hover:text-[#C1272D] hover:bg-red-50 transition-colors shrink-0"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -1445,10 +1384,10 @@ function MyWorkApp() {
       <nav
         aria-label="Thanh chuyển 4 phân hệ"
         className={`app-no-drag min-[960px]:hidden sticky ${
-          isWindowsElectron ? 'top-[104px]' : 'top-16'
-        } z-20 bg-white border-b border-slate-200 px-2 py-1.5 shadow-xs overflow-x-auto`}
+          isWindowsElectron ? 'top-[104px]' : 'top-[calc(4rem+env(safe-area-inset-top))]'
+        } z-20 bg-white border-b border-slate-200 px-2 py-1.5 shadow-xs overflow-x-auto custom-scrollbar`}
       >
-        <div className="grid grid-cols-4 gap-1 min-w-[340px]">
+        <div className="grid grid-cols-4 gap-1 min-w-[330px]">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeModule === item.id;
@@ -1464,14 +1403,14 @@ function MyWorkApp() {
                     ? `${item.label} — Đăng nhập Google để tự động đồng bộ Drive & Lịch`
                     : item.label
                 }
-                className={`relative flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-2 py-1.5 sm:py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
+                className={`relative min-h-[44px] flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 px-1.5 sm:px-2 py-1.5 sm:py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
                   isActive
                     ? 'bg-[#C1272D] text-white shadow-xs'
                     : 'text-slate-700 hover:bg-slate-100'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                <span className="truncate">{item.shortLabel}</span>
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate max-w-full">{item.shortLabel}</span>
                 {needsSignInDot && (
                   <span
                     aria-hidden="true"
@@ -1491,10 +1430,10 @@ function MyWorkApp() {
         <AnimatePresence mode="wait">
           <motion.div
             key={activeModule}
-            initial={{ opacity: 0, y: 8 }}
+            initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.18 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.15 }}
           >
             {activeModule === 'kpi' && (
               <WorkProgressKPI
@@ -1508,50 +1447,58 @@ function MyWorkApp() {
                 kpiAssignments={kpiAssignments}
                 revokedAdmins={revokedAdmins}
                 isLoadingKpi={isLoadingKpi}
+                isSyncing={isSyncingKpi}
+                syncNotice={kpiSyncNotice}
+                onDismissSyncNotice={clearKpiSyncNotice}
                 isSigningIn={isSigningIn}
                 focusAssignmentId={focusAssignmentId}
+                openSystemAdminTick={openSystemAdminTick}
                 onClearFocusAssignment={() => setFocusAssignmentId(null)}
                 onRequestGoogleSignIn={() => void handleGoogleSignIn()}
                 onRequestDriveAccess={handleRequestDriveAccess}
-                onRefreshKpiRole={() => setKpiRefreshTick((t) => t + 1)}
+                onRefreshKpiRole={refreshKpiRole}
                 onNotify={notify}
               />
             )}
             {activeModule === 'calendar_khmer' && <KhmerCalendar />}
             {activeModule === 'tasks' && (
-              <TaskManagement
-                user={user}
-                tasks={tasks}
-                isAuthenticated={isAuthenticated}
-                hasDriveToken={hasDriveToken}
-                onRequestDriveAccess={handleRequestDriveAccess}
-                onSaveTask={handleSaveTask}
-                onDeleteTasks={handleDeleteTasks}
-                onBackHome={() => navigateTo('kpi')}
-                onNotify={notify}
-              />
+              <Suspense fallback={<ModuleLoadingFallback />}>
+                <LazyTaskManagement
+                  user={user}
+                  tasks={tasks}
+                  isAuthenticated={isAuthenticated}
+                  hasDriveToken={hasDriveToken}
+                  onRequestDriveAccess={handleRequestDriveAccess}
+                  onSaveTask={handleSaveTask}
+                  onDeleteTasks={handleDeleteTasks}
+                  onBackHome={() => navigateTo('kpi')}
+                  onNotify={notify}
+                />
+              </Suspense>
             )}
             {activeModule === 'documents' && (
-              <OfficialDocumentManagement
-                user={user}
-                documents={documents}
-                isAuthenticated={isAuthenticated}
-                hasDriveToken={hasDriveToken}
-                isSigningIn={isSigningIn}
-                onSignIn={() => void handleGoogleSignIn()}
-                onRequestDriveAccess={handleRequestDriveAccess}
-                onSaveDocument={handleSaveDocument}
-                onDeleteDocument={handleDeleteDocument}
-                onBackHome={() => navigateTo('kpi')}
-                onNotify={notify}
-              />
+              <Suspense fallback={<ModuleLoadingFallback />}>
+                <LazyOfficialDocumentManagement
+                  user={user}
+                  documents={documents}
+                  isAuthenticated={isAuthenticated}
+                  hasDriveToken={hasDriveToken}
+                  isSigningIn={isSigningIn}
+                  onSignIn={() => void handleGoogleSignIn()}
+                  onRequestDriveAccess={handleRequestDriveAccess}
+                  onSaveDocument={handleSaveDocument}
+                  onDeleteDocument={handleDeleteDocument}
+                  onBackHome={() => navigateTo('kpi')}
+                  onNotify={notify}
+                />
+              </Suspense>
             )}
           </motion.div>
         </AnimatePresence>
       </main>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-slate-200 bg-white mt-auto">
+      <footer className="border-t border-slate-200 bg-white mt-auto pb-[env(safe-area-inset-bottom)]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>
             <strong className="text-slate-700">MY WORK</strong> — Quản trị Tiến độ KPI, Lịch Khmer &amp; Văn bản Hành chính
@@ -1562,14 +1509,14 @@ function MyWorkApp() {
                 ? firebaseSyncWarning || FIREBASE_DESKTOP_SYNC_WARNING
                 : 'Đồng bộ đám mây Firebase Firestore & Google Workspace'
               : isElectron
-              ? 'Chế độ Desktop App (Windows) · Sẵn sàng kết nối tài khoản Google'
-              : 'Đang lưu cục bộ trên trình duyệt · Đăng nhập Google để đồng bộ đám mây'}
+              ? 'Ứng dụng Desktop MY WORK (Windows) · Sẵn sàng đăng nhập Google'
+              : `Phiên bản Web (${typeof window !== 'undefined' ? window.location.hostname || 'localhost' : 'localhost'}) · Đăng nhập Google để đồng bộ đám mây`}
           </span>
         </div>
       </footer>
 
       {/* Toast Notification Stack (bottom-left) */}
-      <div className="fixed bottom-5 left-5 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
+      <div className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] left-3 sm:left-5 right-3 sm:right-auto z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
         <AnimatePresence>
           {toasts.map((toast) => {
             const Icon =
@@ -1605,7 +1552,11 @@ function MyWorkApp() {
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#C1272D] hover:bg-[#A02025] text-white text-[11px] font-bold transition-colors"
                       >
-                        <Settings className="w-3.5 h-3.5" />
+                        {toast.actionLabel.includes('Drive') ? (
+                          <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Settings className="w-3.5 h-3.5 shrink-0" />
+                        )}
                         {toast.actionLabel}
                       </button>
                     </div>
@@ -1637,22 +1588,24 @@ function MyWorkApp() {
           )}
       </AnimatePresence>
 
-      {/* Auto-Update Modal */}
+      {/* Auto-Update Modal (Lazy) */}
       <AnimatePresence>
         {showUpdateModal && (
-          <UpdateModal
-            status={updaterStatus}
-            isElectron={isElectron}
-            isApplyingOta={isApplyingOta}
-            autoApplyCountdown={autoApplyDeferred ? null : autoApplyCountdown}
-            justUpdatedInfo={justUpdatedInfo}
-            onClose={() => setShowUpdateModal(false)}
-            onCheck={handleCheckUpdates}
-            onDownload={handleDownloadUpdate}
-            onApplyOta={() => void handleApplyOtaNow()}
-            onDeferAutoApply={handleDeferAutoApply}
-            onInstall={handleInstallUpdate}
-          />
+          <Suspense fallback={null}>
+            <LazyUpdateModal
+              status={updaterStatus}
+              isElectron={isElectron}
+              isApplyingOta={isApplyingOta}
+              autoApplyCountdown={autoApplyDeferred ? null : autoApplyCountdown}
+              justUpdatedInfo={justUpdatedInfo}
+              onClose={() => setShowUpdateModal(false)}
+              onCheck={handleCheckUpdates}
+              onDownload={handleDownloadUpdate}
+              onApplyOta={() => void handleApplyOtaNow()}
+              onDeferAutoApply={handleDeferAutoApply}
+              onInstall={handleInstallUpdate}
+            />
+          </Suspense>
         )}
       </AnimatePresence>
       {/* Electron System Browser OAuth Waiting Modal */}
@@ -1682,17 +1635,33 @@ function MyWorkApp() {
         )}
       </AnimatePresence>
 
-      {/* Google OAuth Desktop Settings Modal (JSON Import / Manual / 3-tier status) */}
+      {/* Google OAuth Desktop Settings Modal (Lazy) */}
       <AnimatePresence>
         {showOAuthSettings && (
-          <GoogleOAuthSettingsModal
-            isElectron={isElectron}
-            onClose={() => setShowOAuthSettings(false)}
-            onSignInNow={() => {
-              setShowOAuthSettings(false);
+          <Suspense fallback={null}>
+            <LazyGoogleOAuthSettingsModal
+              isElectron={isElectron}
+              onClose={() => setShowOAuthSettings(false)}
+              onSignInNow={() => {
+                setShowOAuthSettings(false);
+                void handleGoogleSignIn();
+              }}
+              onNotify={notify}
+            />
+          </Suspense>
+        )}
+      </AnimatePresence>
+
+      {/* Web Unauthorized Domain 1-Tap Unlock Modal */}
+      <AnimatePresence>
+        {showUnauthorizedDomain && !isElectron && (
+          <UnauthorizedDomainModal
+            isRetrying={isSigningIn}
+            onClose={() => setShowUnauthorizedDomain(false)}
+            onRetrySignIn={() => {
+              setShowUnauthorizedDomain(false);
               void handleGoogleSignIn();
             }}
-            onNotify={notify}
           />
         )}
       </AnimatePresence>
@@ -1723,8 +1692,11 @@ function MyWorkApp() {
                 Tài khoản đã bị khóa hoặc xóa vĩnh viễn
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Tài khoản <strong className="font-mono text-slate-900">{revokedLockRecord.email}</strong> đã bị Chủ sở hữu / Admin hệ thống{' '}
-                <strong>{revokedLockRecord.action === 'locked' ? 'khóa vĩnh viễn' : 'xóa vĩnh viễn'}</strong>. Toàn bộ dữ liệu liên quan và bộ nhớ cục bộ đã được làm sạch không thể khôi phục.
+                Tài khoản Admin của bạn đã bị Chủ sở hữu hệ thống khóa/xóa. Toàn bộ dữ liệu đã được xóa vĩnh viễn và không thể đăng nhập.{' '}
+                <span className="block mt-1.5 text-xs text-slate-500">
+                  Gmail: <strong className="font-mono text-slate-900">{revokedLockRecord.email}</strong> (
+                  {revokedLockRecord.action === 'locked' ? 'Đã khóa vĩnh viễn' : 'Đã xóa vĩnh viễn'}).
+                </span>
               </p>
               {revokedLockRecord.reason && (
                 <p className="text-xs text-slate-500 bg-slate-50 rounded-lg px-3 py-2 border border-slate-200">
@@ -1742,14 +1714,103 @@ function MyWorkApp() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Mobile PWA Install Banner & iOS Safari 2-step guide (Web only) */}
+      <PwaInstallBanner />
     </div>
+  );
+}
+
+function MyWorkAppRoot() {
+  const [user, setUser] = useState<User>(GUEST_USER);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [revokedLockRecord, setRevokedLockRecord] = useState<RevokedAccountRecord | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => window.clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
+
+  const deduplicateToast = useCallback(
+    (
+      message: string,
+      type: 'success' | 'error' | 'info' = 'info',
+      action?: { label: string; onClick: () => void }
+    ) => {
+      const duration = action ? 8000 : 3800;
+      setToasts((prev) => {
+        if (prev.some((t) => t.message === message && t.type === type)) {
+          return prev;
+        }
+        const id = Date.now() + Math.floor(Math.random() * 1000);
+        const timerId = window.setTimeout(() => {
+          toastTimersRef.current.delete(id);
+          setToasts((curr) => curr.filter((t) => t.id !== id));
+        }, duration);
+        toastTimersRef.current.set(id, timerId);
+        return [
+          ...prev,
+          { id, message, type, actionLabel: action?.label, onAction: action?.onClick },
+        ];
+      });
+    },
+    []
+  );
+
+  const handleRevokedFromProvider = useCallback(
+    (rec: RevokedAccountRecord) => {
+      forceWipeLocalUserData(user.email, user.id);
+      setRevokedLockRecord(rec);
+      setIsAuthenticated(false);
+      setUser(GUEST_USER);
+      clearAccessToken();
+      void signOutGoogleDualMode().catch(() => {});
+      deduplicateToast(
+        'Tài khoản Admin của bạn đã bị Chủ sở hữu hệ thống khóa/xóa. Toàn bộ dữ liệu đã được xóa vĩnh viễn và không thể đăng nhập.',
+        'error'
+      );
+    },
+    [user.email, user.id, deduplicateToast]
+  );
+
+  const handleRulesWarning = useCallback(
+    (msg: string) => {
+      deduplicateToast(msg, 'error');
+    },
+    [deduplicateToast]
+  );
+
+  return (
+    <KpiDataProvider
+      user={user}
+      isAuthenticated={isAuthenticated}
+      onRevokedDetected={handleRevokedFromProvider}
+      onRulesWarning={handleRulesWarning}
+    >
+      <MyWorkAppContent
+        user={user}
+        setUser={setUser}
+        isAuthenticated={isAuthenticated}
+        setIsAuthenticated={setIsAuthenticated}
+        revokedLockRecord={revokedLockRecord}
+        setRevokedLockRecord={setRevokedLockRecord}
+        deduplicateToast={deduplicateToast}
+        toasts={toasts}
+        setToasts={setToasts}
+      />
+    </KpiDataProvider>
   );
 }
 
 export default function App() {
   return (
     <ErrorBoundary>
-      <MyWorkApp />
+      <MyWorkAppRoot />
     </ErrorBoundary>
   );
 }

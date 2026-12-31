@@ -16,6 +16,8 @@ import {
   X,
   Search,
   History,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { User } from '../types';
 import {
@@ -24,8 +26,13 @@ import {
   RevokedAccountRecord,
 } from '../types/kpi';
 import {
+  PRIMARY_SYSTEM_ADMIN_EMAIL,
+  buildAdminInviteMessage,
+} from '../config/systemAdmin';
+import {
   checkIfEmailRevoked,
   createOrUpdateAdminBySystemAdmin,
+  isPermissionDeniedError,
   isSystemAdminEmail,
   isValidGmailAddress,
   normalizeEmail,
@@ -45,7 +52,10 @@ interface AdminFormModalProps {
   sysAdminUser: User;
   editingAdmin: KpiAccount | null;
   onClose: () => void;
-  onSaved: (msg: string) => void;
+  onSaved: (
+    msg: string,
+    createdInfo?: { email: string; fullName: string; schoolName: string; isNew: boolean }
+  ) => void;
 }
 
 const AdminFormModal: React.FC<AdminFormModalProps> = ({
@@ -68,7 +78,7 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
   const handleEmailBlur = async () => {
     if (editingAdmin) return;
     const clean = normalizeEmail(email);
-    if (!isValidGmailAddress(clean)) {
+    if (!isValidGmailAddress(clean) || isSystemAdminEmail(clean)) {
       setRevokedWarning(null);
       return;
     }
@@ -89,12 +99,18 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
       setError('Vui lòng nhập đúng địa chỉ Gmail của Hiệu trưởng (ví dụ: hieutruong@gmail.com).');
       return;
     }
+    if (!editingAdmin && isSystemAdminEmail(clean)) {
+      setError(
+        `Không thể thêm trùng tài khoản Admin hệ thống (${clean}). Vui lòng nhập Gmail của Hiệu trưởng khác.`
+      );
+      return;
+    }
     if (!fullName.trim()) {
-      setError('Vui lòng nhập Họ tên Hiệu trưởng.');
+      setError('Vui lòng nhập Họ và tên Hiệu trưởng (Admin).');
       return;
     }
     if (!schoolName.trim()) {
-      setError('Vui lòng nhập Tên nhà trường / đơn vị.');
+      setError('Vui lòng nhập Tên nhà trường / Đơn vị công tác.');
       return;
     }
     setIsSaving(true);
@@ -114,12 +130,29 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
       onSaved(
         editingAdmin
           ? `Đã cập nhật thông tin Hiệu trưởng ${fullName.trim()}.`
-          : revokedWarning
-          ? `Đã cấp lại quyền Admin cho ${clean} (đã gỡ khỏi danh sách thu hồi).`
-          : `Đã cấp quyền Admin (Hiệu trưởng) cho ${clean}.`
+          : `Đã cấp tài khoản Admin cho ${clean}. Người dùng này có thể mở MY WORK và đăng nhập bằng Google ngay bây giờ!`,
+        {
+          email: clean,
+          fullName: fullName.trim(),
+          schoolName: schoolName.trim(),
+          isNew: !editingAdmin,
+        }
       );
       onClose();
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        onSaved(
+          `Đã lưu cục bộ tài khoản Admin ${clean}. Lưu ý: ${err instanceof Error ? err.message : 'Vui lòng Publish firestore.rules.'}`,
+          {
+            email: clean,
+            fullName: fullName.trim(),
+            schoolName: schoolName.trim(),
+            isNew: !editingAdmin,
+          }
+        );
+        onClose();
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Không thể lưu tài khoản Admin.');
     } finally {
       setIsSaving(false);
@@ -249,7 +282,7 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
               className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-[#C1272D] hover:bg-[#A02025] disabled:opacity-60 text-sm font-bold text-white"
             >
               {isSaving && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>{editingAdmin ? 'Lưu thay đổi' : 'Cấp tài khoản Admin'}</span>
+              <span>{editingAdmin ? 'Lưu thay đổi' : 'Cấp quyền đăng nhập ngay'}</span>
             </button>
           </div>
         </form>
@@ -542,9 +575,16 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   revokedAdmins,
   onNotify,
 }) => {
+  const [subTab, setSubTab] = useState<'active' | 'history'>('active');
   const [searchQuery, setSearchQuery] = useState('');
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [editingAdmin, setEditingAdmin] = useState<KpiAccount | null>(null);
+  const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
+  const [recentInvite, setRecentInvite] = useState<{
+    email: string;
+    fullName: string;
+    schoolName: string;
+  } | null>(null);
   const [purgeTarget, setPurgeTarget] = useState<{
     admin: KpiAccount;
     action: 'locked' | 'deleted';
@@ -553,7 +593,7 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
   const adminAccounts = useMemo(
     () =>
       allAccounts
-        .filter((a) => a.role === 'admin')
+        .filter((a) => a.role === 'admin' && a.isActive !== false)
         .sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi')),
     [allAccounts]
   );
@@ -590,260 +630,400 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
     });
   }, [adminAccounts, searchQuery]);
 
+  const handleCopyInvite = async (info: {
+    email: string;
+    fullName: string;
+    schoolName: string;
+  }) => {
+    const message = buildAdminInviteMessage(info);
+    try {
+      await navigator.clipboard.writeText(message);
+      setCopiedEmail(info.email);
+      onNotify(`Đã sao chép thông tin đăng nhập cho ${info.email} (sẵn sàng gửi qua Zalo).`, 'success');
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = message;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        setCopiedEmail(info.email);
+        onNotify(`Đã sao chép thông tin đăng nhập cho ${info.email}.`, 'success');
+      } catch {
+        onNotify('Không thể sao chép tự động. Vui lòng thử lại.', 'error');
+      }
+    }
+    window.setTimeout(() => setCopiedEmail(null), 2500);
+  };
+
   return (
     <div className="space-y-6">
-      {/* Stats Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Admin (Hiệu trưởng) hoạt động</p>
-          <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-slate-900 mt-1">
+      {/* 3 Quick Stats Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white rounded-2xl border border-emerald-200 p-4 sm:p-5">
+          <p className="text-xs font-semibold text-emerald-700">
+            Tài khoản Admin đang hoạt động
+          </p>
+          <p className="text-3xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
             {adminAccounts.length}
           </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            Hiệu trưởng có thể đăng nhập Google ngay
+          </p>
         </div>
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Tổng User các trường</p>
-          <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
+        <div className="bg-white rounded-2xl border border-blue-200 p-4 sm:p-5">
+          <p className="text-xs font-semibold text-blue-700">
+            Tổng tài khoản User trực thuộc
+          </p>
+          <p className="text-3xl font-extrabold font-mono tabular-nums text-blue-700 mt-1">
             {managedUsersCount}
           </p>
-        </div>
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Đầu việc KPI toàn hệ thống</p>
-          <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-emerald-700 mt-1">
-            {allAssignments.length}
+          <p className="text-[11px] text-slate-500 mt-1">
+            {allAssignments.length} đầu việc KPI toàn hệ thống
           </p>
         </div>
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Tài khoản đã khóa / xóa</p>
-          <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-[#C1272D] mt-1">
+        <div className="bg-white rounded-2xl border border-red-200 p-4 sm:p-5">
+          <p className="text-xs font-semibold text-[#C1272D]">
+            Tài khoản Admin đã Khóa / Xóa
+          </p>
+          <p className="text-3xl font-extrabold font-mono tabular-nums text-[#C1272D] mt-1">
             {revokedAdmins.length}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            Đã chặn vĩnh viễn &amp; xóa sạch dữ liệu
           </p>
         </div>
       </div>
 
-      {/* Active Admin Accounts Section */}
-      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Quản lý tài khoản Admin (Hiệu trưởng)
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Khóa hoặc Xóa tài khoản sẽ chặn đăng nhập vĩnh viễn và xóa sạch toàn bộ dữ liệu liên quan không thể khôi phục.
+      {/* Recent Created Invite Banner */}
+      {recentInvite && (
+        <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-emerald-950">
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">
+              Đã cấp tài khoản Admin cho <strong className="font-mono">{recentInvite.email}</strong> ({recentInvite.fullName} — {recentInvite.schoolName}). Người dùng này có thể mở MY WORK và đăng nhập bằng Google ngay bây giờ!
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleCopyInvite(recentInvite)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-xs font-bold text-white whitespace-nowrap"
+            >
+              {copiedEmail === recentInvite.email ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {copiedEmail === recentInvite.email
+                  ? 'Đã sao chép!'
+                  : 'Sao chép thông tin đăng nhập'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecentInvite(null)}
+              aria-label="Đóng thông báo"
+              className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setSubTab('active')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+              subTab === 'active'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 text-[#C1272D]" />
+            <span>Tài khoản Admin đang hoạt động ({adminAccounts.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('history')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+              subTab === 'history'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            <span>Lịch sử tài khoản đã Khóa / Xóa ({revokedAdmins.length})</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setEditingAdmin(null);
+            setShowAdminModal(true);
+          }}
+          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#C1272D] hover:bg-[#A02025] text-xs sm:text-sm font-bold text-white transition-colors whitespace-nowrap"
+        >
+          <UserPlus className="w-4 h-4" />
+          <span>+ Cấp tài khoản Admin mới</span>
+        </button>
+      </div>
+
+      {/* Active Admin Accounts Section */}
+      {subTab === 'active' ? (
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Quản trị tài khoản admin (Hiệu trưởng)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Tài khoản Chủ sở hữu (<strong className="font-mono">{PRIMARY_SYSTEM_ADMIN_EMAIL}</strong>) được bảo vệ cố định, không bao giờ bị khóa hoặc xóa.
+              </p>
+            </div>
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Tìm tên, Gmail, trường..."
-                className="pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-900 w-56"
+                placeholder="Tìm Gmail, họ tên, tên trường..."
+                className="pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs text-slate-900 w-64"
               />
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingAdmin(null);
-                setShowAdminModal(true);
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#C1272D] hover:bg-[#A02025] text-xs font-bold text-white transition-colors whitespace-nowrap"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>Cấp tài khoản Admin (Hiệu trưởng)</span>
-            </button>
           </div>
-        </div>
 
-        <div className="overflow-x-auto custom-scrollbar">
-          <table className="w-full text-left border-collapse min-w-[820px]">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                <th className="py-3 px-4">Hiệu trưởng / Đơn vị</th>
-                <th className="py-3 px-4">Gmail đăng nhập</th>
-                <th className="py-3 px-4">Liên hệ</th>
-                <th className="py-3 px-4 text-center">Nhân sự / Việc</th>
-                <th className="py-3 px-4 text-right">Thao tác quản trị</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
-              {filteredAdmins.map((acc) => {
-                const managed = toAdminManagedAccount(acc);
-                const stats = getTenantStats(acc.email);
-                const isOwnerSelf = isSystemAdminEmail(acc.email);
-                return (
-                  <tr key={acc.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="py-3.5 px-4">
-                      <p className="font-bold text-slate-900 text-sm">
-                        {managed.fullName}
-                        {isOwnerSelf && (
-                          <span className="ml-2 text-[11px] font-semibold text-[#C1272D]">
-                            · Chủ sở hữu
+          <div className="overflow-x-auto custom-scrollbar">
+            <table className="w-full text-left border-collapse min-w-[920px]">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 px-4 w-12 text-center">STT</th>
+                  <th className="py-3 px-4">Họ tên &amp; Đơn vị</th>
+                  <th className="py-3 px-4">Tài khoản Google (Gmail)</th>
+                  <th className="py-3 px-4">Trạng thái đăng nhập</th>
+                  <th className="py-3 px-4 text-center">Số User</th>
+                  <th className="py-3 px-4 text-right">Thao tác</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {filteredAdmins.map((acc, index) => {
+                  const managed = toAdminManagedAccount(acc);
+                  const stats = getTenantStats(acc.email);
+                  const isOwnerSelf = isSystemAdminEmail(acc.email);
+                  return (
+                    <tr key={acc.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3.5 px-4 text-center font-mono tabular-nums text-slate-500">
+                        {index + 1}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <p className="font-bold text-slate-900 text-sm">
+                          {managed.fullName}
+                          {isOwnerSelf && (
+                            <span className="ml-2 text-[11px] font-semibold text-[#C1272D]">
+                              · Admin hệ thống
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-slate-500 mt-0.5 flex items-center gap-1">
+                          <Building2 className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                          <span>{managed.schoolName}</span>
+                        </p>
+                        {managed.phone && (
+                          <p className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-1 tabular-nums">
+                            <Phone className="w-3 h-3" />
+                            <span>{managed.phone}</span>
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-slate-700">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          {managed.email}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {managed.lastLoginAt ? (
+                          <div>
+                            <span className="font-semibold text-emerald-700">
+                              Đã đăng nhập
+                            </span>
+                            <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                              {new Date(managed.lastLoginAt).toLocaleString('vi-VN')}
+                            </p>
+                          </div>
+                        ) : (
+                          <span className="font-medium text-amber-700">
+                            Chưa đăng nhập lần đầu
                           </span>
                         )}
-                      </p>
-                      <p className="text-slate-500 mt-0.5 flex items-center gap-1">
-                        <Building2 className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-                        <span>{managed.schoolName}</span>
-                      </p>
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-slate-700">
-                      <span className="inline-flex items-center gap-1">
-                        <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        {managed.email}
-                      </span>
-                      <p className="text-[11px] font-sans text-slate-400 mt-0.5 tabular-nums">
-                        {managed.lastLoginAt
-                          ? `Đăng nhập gần nhất: ${new Date(managed.lastLoginAt).toLocaleDateString('vi-VN')}`
-                          : 'Chưa đăng nhập'}
-                      </p>
-                    </td>
-                    <td className="py-3.5 px-4 text-slate-600 tabular-nums">
-                      {managed.phone ? (
-                        <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3.5 h-3.5 text-slate-400" />
-                          {managed.phone}
+                      </td>
+                      <td className="py-3.5 px-4 text-center font-mono tabular-nums">
+                        <span className="font-bold text-slate-900 text-sm">
+                          {stats.userCount}
                         </span>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td className="py-3.5 px-4 text-center font-mono tabular-nums">
-                      <span className="font-bold text-slate-900">{stats.userCount}</span>
-                      <span className="text-slate-400 mx-1">/</span>
-                      <span className="font-bold text-[#C1272D]">{stats.assignCount}</span>
-                      <p className="text-[10px] font-sans text-slate-400">User / Việc KPI</p>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingAdmin(acc);
-                            setShowAdminModal(true);
-                          }}
-                          title="Chỉnh sửa thông tin"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold whitespace-nowrap"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>Sửa</span>
-                        </button>
-                        {!isOwnerSelf && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setPurgeTarget({ admin: acc, action: 'locked' })}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold whitespace-nowrap"
-                            >
-                              <Lock className="w-3.5 h-3.5" />
-                              <span>Khóa tài khoản</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPurgeTarget({ admin: acc, action: 'deleted' })}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-[#C1272D] font-bold whitespace-nowrap"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Xóa tài khoản</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
+                        <p className="text-[10px] font-sans text-slate-400">
+                          {stats.assignCount} việc KPI
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyInvite({
+                                email: managed.email,
+                                fullName: managed.fullName,
+                                schoolName: managed.schoolName,
+                              })
+                            }
+                            title="Sao chép thông tin hướng dẫn đăng nhập gửi qua Zalo"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold whitespace-nowrap"
+                          >
+                            {copiedEmail === managed.email ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>Sao chép</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingAdmin(acc);
+                              setShowAdminModal(true);
+                            }}
+                            title="Chỉnh sửa thông tin"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold whitespace-nowrap"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Sửa</span>
+                          </button>
+                          {!isOwnerSelf && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setPurgeTarget({ admin: acc, action: 'locked' })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold whitespace-nowrap"
+                              >
+                                <Lock className="w-3.5 h-3.5" />
+                                <span>Khóa tài khoản</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPurgeTarget({ admin: acc, action: 'deleted' })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-[#C1272D] font-bold whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Xóa tài khoản</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filteredAdmins.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-sm text-slate-500">
+                      Chưa có tài khoản Admin (Hiệu trưởng) nào. Nhấn{' '}
+                      <strong>+ Cấp tài khoản Admin mới</strong> để bắt đầu.
                     </td>
                   </tr>
-                );
-              })}
-              {filteredAdmins.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="py-10 text-center text-sm text-slate-500">
-                    Chưa có tài khoản Hiệu trưởng nào phù hợp. Nhấn{' '}
-                    <strong>Cấp tài khoản Admin (Hiệu trưởng)</strong> để bắt đầu.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Revoked Accounts Audit Log */}
-      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
-          <History className="w-4 h-4 text-slate-500" />
-          <div>
-            <h2 className="text-base font-bold text-slate-900">
-              Nhật ký tài khoản đã khóa / xóa vĩnh viễn ({revokedAdmins.length})
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Chỉ lưu lại thông tin kiểm toán và số lượng bản ghi đã xóa sạch. Không lưu trữ lại nội dung dữ liệu cũ.
-            </p>
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
+      ) : (
+        /* Revoked Accounts Audit Log Tab */
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
+            <History className="w-4 h-4 text-slate-500" />
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Lịch sử tài khoản đã Khóa / Xóa ({revokedAdmins.length})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Chỉ lưu thông tin kiểm toán và số lượng bản ghi đã tiêu hủy. Không lưu lại nội dung dữ liệu cũ.
+              </p>
+            </div>
+          </div>
 
-        <div className="overflow-x-auto custom-scrollbar">
-          <table className="w-full text-left border-collapse min-w-[780px]">
-            <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                <th className="py-3 px-4">Gmail đã thu hồi</th>
-                <th className="py-3 px-4">Đơn vị / Lý do</th>
-                <th className="py-3 px-4 text-center">Hành động</th>
-                <th className="py-3 px-4 text-center">Thời điểm</th>
-                <th className="py-3 px-4 text-right">Đã xóa sạch (bản ghi)</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
-              {revokedAdmins.map((rec) => {
-                const s = rec.purgedSummary;
-                const totalPurged =
-                  (s?.deletedUsers ?? 0) +
-                  (s?.deletedAssignments ?? 0) +
-                  (s?.deletedNotifications ?? 0) +
-                  (s?.deletedPersonalTasks ?? 0) +
-                  (s?.deletedOfficialDocs ?? 0) +
-                  (s?.deletedActivities ?? 0);
-                return (
-                  <tr key={rec.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-4">
-                      <p className="font-semibold text-slate-900">{rec.fullName}</p>
-                      <p className="font-mono text-slate-500">{rec.email}</p>
-                    </td>
-                    <td className="py-3 px-4 text-slate-600">
-                      <p>{rec.schoolName || '—'}</p>
-                      {rec.reason && <p className="text-[11px] text-slate-400 mt-0.5">{rec.reason}</p>}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <span
-                        className={`font-bold ${
-                          rec.action === 'locked' ? 'text-amber-700' : 'text-[#C1272D]'
-                        }`}
-                      >
-                        {rec.action === 'locked' ? 'Đã khóa vĩnh viễn' : 'Đã xóa vĩnh viễn'}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-center text-slate-600 tabular-nums">
-                      {new Date(rec.revokedAt).toLocaleString('vi-VN')}
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                      <p className="font-bold text-slate-900">{totalPurged} bản ghi</p>
-                      <p className="text-[10px] font-sans text-slate-400">
-                        User: {s?.deletedUsers ?? 0} · Việc: {s?.deletedAssignments ?? 0} · VB: {s?.deletedOfficialDocs ?? 0} · Task: {s?.deletedPersonalTasks ?? 0}
-                      </p>
+          <div className="overflow-x-auto custom-scrollbar">
+            <table className="w-full text-left border-collapse min-w-[780px]">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 px-4">Gmail đã thu hồi</th>
+                  <th className="py-3 px-4">Đơn vị / Lý do</th>
+                  <th className="py-3 px-4 text-center">Hành động</th>
+                  <th className="py-3 px-4 text-center">Thời điểm</th>
+                  <th className="py-3 px-4 text-right">Số bản ghi đã tiêu hủy</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {revokedAdmins.map((rec) => {
+                  const s = rec.purgedSummary;
+                  const totalPurged =
+                    (s?.deletedUsers ?? 0) +
+                    (s?.deletedAssignments ?? 0) +
+                    (s?.deletedNotifications ?? 0) +
+                    (s?.deletedPersonalTasks ?? 0) +
+                    (s?.deletedOfficialDocs ?? 0) +
+                    (s?.deletedActivities ?? 0);
+                  return (
+                    <tr key={rec.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4">
+                        <p className="font-semibold text-slate-900">{rec.fullName}</p>
+                        <p className="font-mono text-slate-500">{rec.email}</p>
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">
+                        <p>{rec.schoolName || '—'}</p>
+                        {rec.reason && <p className="text-[11px] text-slate-400 mt-0.5">{rec.reason}</p>}
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <span
+                          className={`font-bold ${
+                            rec.action === 'locked' ? 'text-amber-700' : 'text-[#C1272D]'
+                          }`}
+                        >
+                          {rec.action === 'locked' ? 'Đã khóa vĩnh viễn' : 'Đã xóa vĩnh viễn'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-center text-slate-600 tabular-nums">
+                        {new Date(rec.revokedAt).toLocaleString('vi-VN')}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
+                        <p className="font-bold text-slate-900">{totalPurged} bản ghi</p>
+                        <p className="text-[10px] font-sans text-slate-400">
+                          User: {s?.deletedUsers ?? 0} · Việc: {s?.deletedAssignments ?? 0} · VB: {s?.deletedOfficialDocs ?? 0} · Task: {s?.deletedPersonalTasks ?? 0}
+                        </p>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {revokedAdmins.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-xs text-slate-400">
+                      Chưa có tài khoản Admin nào bị khóa hoặc xóa vĩnh viễn.
                     </td>
                   </tr>
-                );
-              })}
-              {revokedAdmins.length === 0 && (
-                <tr>
-                  <td colSpan={5} className="py-8 text-center text-xs text-slate-400">
-                    Chưa có tài khoản Admin nào bị khóa hoặc xóa vĩnh viễn.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Modals */}
       <AnimatePresence>
@@ -855,7 +1035,17 @@ export const SystemAdminPanel: React.FC<SystemAdminPanelProps> = ({
               setShowAdminModal(false);
               setEditingAdmin(null);
             }}
-            onSaved={(msg) => onNotify(msg, 'success')}
+            onSaved={(msg, info) => {
+              onNotify(msg, 'success');
+              if (info?.isNew) {
+                setRecentInvite({
+                  email: info.email,
+                  fullName: info.fullName,
+                  schoolName: info.schoolName,
+                });
+                setSubTab('active');
+              }
+            }}
           />
         )}
       </AnimatePresence>

@@ -499,6 +499,42 @@
         }
       },
       "required": ["id", "email", "fullName", "action", "revokedBySystemAdmin", "revokedAt"]
+    },
+    "SystemAdmin": {
+      "title": "SystemAdmin",
+      "description": "Hồ sơ Chủ sở hữu / Admin hệ thống tối cao (luôn bao gồm ckhechag@gmail.com).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 254,
+          "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "fullName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["system_admin"],
+          "maxLength": 32
+        },
+        "userUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "lastLoginAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": ["id", "email", "role", "updatedAt"]
     }
   },
   "firestore": {
@@ -513,6 +549,10 @@
     "/user_activities/{activityId}": {
       "schema": { "$ref": "#/entities/UserActivity" },
       "description": "Lưu trữ nhật ký hoạt động riêng tư của từng người dùng."
+    },
+    "/system_admins/{emailId}": {
+      "schema": { "$ref": "#/entities/SystemAdmin" },
+      "description": "Danh sách Chủ sở hữu / Admin hệ thống có toàn quyền quản trị."
     },
     "/kpi_accounts/{emailId}": {
       "schema": { "$ref": "#/entities/KpiAccount" },

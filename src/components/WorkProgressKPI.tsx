@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence } from 'motion/react';
 import {
   Plus,
@@ -42,6 +42,7 @@ import {
 } from '../types/kpi';
 import {
   BatchAssignmentProgress,
+  PRIMARY_SYSTEM_ADMIN_EMAIL,
   PRIORITY_LABELS,
   STATUS_LABELS,
   acceptKpiAssignment,
@@ -51,6 +52,7 @@ import {
   deleteKpiAccount,
   deleteKpiAssignment,
   isPrincipalAdminEmail,
+  isSystemAdminEmail,
   normalizeEmail,
   openSafeExternalLink,
   reviewKpiAssignment,
@@ -63,12 +65,23 @@ import { getVietnamDateParts, safeFormatDate } from '../utils/dateUtils';
 import {
   AccountFormModal,
   AssignmentFormModal,
-  KpiAttachmentList,
   ReviewAssignmentModal,
   UserReportModal,
 } from './kpi/KpiModals';
-import { KpiAnalyticsPanel } from './kpi/KpiAnalyticsPanel';
-import { SystemAdminPanel } from './SystemAdminPanel';
+import { KpiAssignmentCard } from './kpi/KpiAssignmentCard';
+
+const LazyKpiAnalyticsPanel = React.lazy(() =>
+  import('./kpi/KpiAnalyticsPanel').then((m) => ({ default: m.KpiAnalyticsPanel }))
+);
+const LazySystemAdminPanel = React.lazy(() =>
+  import('./SystemAdminPanel').then((m) => ({ default: m.SystemAdminPanel }))
+);
+
+const TabLoadingFallback: React.FC<{ label?: string }> = ({ label = 'Đang tải...' }) => (
+  <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs font-medium text-slate-500">
+    {label}
+  </div>
+);
 
 interface WorkProgressKPIProps {
   user: User;
@@ -81,8 +94,12 @@ interface WorkProgressKPIProps {
   kpiAssignments: KpiAssignment[];
   revokedAdmins?: RevokedAccountRecord[];
   isLoadingKpi: boolean;
+  isSyncing?: boolean;
+  syncNotice?: string | null;
+  onDismissSyncNotice?: () => void;
   isSigningIn?: boolean;
   focusAssignmentId: string | null;
+  openSystemAdminTick?: number;
   onClearFocusAssignment: () => void;
   onRequestGoogleSignIn: () => void;
   onRequestDriveAccess: (interactive: boolean, requiredScope?: string) => Promise<string | null>;
@@ -109,8 +126,12 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   kpiAssignments,
   revokedAdmins = [],
   isLoadingKpi,
+  isSyncing = false,
+  syncNotice = null,
+  onDismissSyncNotice,
   isSigningIn = false,
   focusAssignmentId,
+  openSystemAdminTick = 0,
   onClearFocusAssignment,
   onRequestGoogleSignIn,
   onRequestDriveAccess,
@@ -137,6 +158,8 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   const [priorityFilter, setPriorityFilter] = useState<'all' | KpiPriority>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
   const [periodFilter, setPeriodFilter] = useState<string>('all'); // 'all' | 'm:12' | 'q:4'
+  const [pageSize, setPageSize] = useState<number>(20); // 20 | 40 | 50 | 0 (all)
+  const [currentPage, setCurrentPage] = useState<number>(1);
 
   // Modals
   const [showAssignmentModal, setShowAssignmentModal] = useState(false);
@@ -190,6 +213,13 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     }
     onClearFocusAssignment();
   }, [focusAssignmentId, kpiAssignments, isAdmin, isUser, onClearFocusAssignment]);
+
+  // Switch straight to 'Quản trị tài khoản admin' tab when Header shortcut is clicked
+  useEffect(() => {
+    if (openSystemAdminTick > 0 && isSystemAdmin) {
+      setAdminTab('system_admin');
+    }
+  }, [openSystemAdminTick, isSystemAdmin]);
 
   const userAccounts = useMemo(
     () => kpiAccounts.filter((a) => a.role === 'user'),
@@ -340,23 +370,60 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     });
   };
 
-  const handleDeleteAssignment = async (assignment: KpiAssignment) => {
-    const confirmed = window.confirm(
-      `Bạn có chắc muốn xóa công việc "${assignment.title}" giao cho ${assignment.assigneeName}?`
-    );
-    if (!confirmed) return;
-    await deleteKpiAssignment(user, assignment.id);
-    onNotify('Đã xóa công việc.', 'info');
-  };
+  const handleDeleteAssignment = useCallback(
+    async (assignment: KpiAssignment) => {
+      const confirmed = window.confirm(
+        `Bạn có chắc muốn xóa công việc "${assignment.title}" giao cho ${assignment.assigneeName}?`
+      );
+      if (!confirmed) return;
+      await deleteKpiAssignment(user, assignment.id);
+      onNotify('Đã xóa công việc.', 'info');
+    },
+    [user, onNotify]
+  );
 
-  const handleAcceptAssignment = async (assignment: KpiAssignment) => {
-    try {
-      await acceptKpiAssignment(user, assignment);
-      onNotify(`Đã tiếp nhận công việc "${assignment.title}".`, 'success');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Không thể tiếp nhận công việc.', 'error');
-    }
-  };
+  const handleAcceptAssignment = useCallback(
+    async (assignment: KpiAssignment) => {
+      try {
+        await acceptKpiAssignment(user, assignment);
+        onNotify(`Đã tiếp nhận công việc "${assignment.title}".`, 'success');
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Không thể tiếp nhận công việc.', 'error');
+      }
+    },
+    [user, onNotify]
+  );
+
+  const handleEditAssignment = useCallback((assignment: KpiAssignment) => {
+    setEditingAssignment(assignment);
+    setShowAssignmentModal(true);
+  }, []);
+
+  const handleReviewAssignment = useCallback((assignment: KpiAssignment) => {
+    setReviewingAssignment(assignment);
+  }, []);
+
+  const handleReportAssignment = useCallback((assignment: KpiAssignment) => {
+    setReportingAssignment(assignment);
+  }, []);
+
+  // Reset pagination when filters change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, statusFilter, priorityFilter, assigneeFilter, periodFilter, pageSize]);
+
+  const totalPages = useMemo(() => {
+    if (pageSize <= 0) return 1;
+    return Math.max(1, Math.ceil(filteredAssignments.length / pageSize));
+  }, [filteredAssignments.length, pageSize]);
+
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  const paginatedAssignments = useMemo(() => {
+    if (pageSize <= 0) return filteredAssignments;
+    const start = (safeCurrentPage - 1) * pageSize;
+    return filteredAssignments.slice(start, start + pageSize);
+  }, [filteredAssignments, pageSize, safeCurrentPage]);
 
   const handleSubmitReport = async (
     assignment: KpiAssignment,
@@ -481,6 +548,9 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
               {isSigningIn ? 'Đang mở đăng nhập Google...' : 'Đăng nhập bằng tài khoản Google'}
             </span>
           </button>
+          <p className="text-[11px] text-slate-500 mt-3 max-w-md mx-auto leading-relaxed">
+            Hỗ trợ tự động phân quyền cho Admin hệ thống, Hiệu trưởng (Admin) và Cán bộ/Giáo viên (User) theo tài khoản Google.
+          </p>
         </div>
         <p className="text-xs text-slate-400">
           Các phân hệ Lịch Khmer, Quản lý công việc cá nhân và Quản lý văn bản vẫn hoạt động bình thường.
@@ -524,7 +594,8 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
               </>
             ) : (
               <>
-                Tài khoản Google <strong className="text-slate-900">{user.email}</strong> chưa được Hiệu trưởng (Admin) cấp quyền tham gia phân hệ Tiến độ công việc &amp; KPI. Vui lòng liên hệ Quản trị viên để được thêm tài khoản.
+                Tài khoản <strong className="font-mono text-slate-900">{user.email}</strong> chưa được cấp quyền truy cập phân hệ Tiến độ công việc. Nếu bạn là Hiệu trưởng, vui lòng liên hệ Admin hệ thống (
+                <strong className="font-mono text-slate-900">{PRIMARY_SYSTEM_ADMIN_EMAIL}</strong>) để được cấp tài khoản Admin.
               </>
             )}
           </p>
@@ -579,9 +650,17 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
               : 'Không gian Cán bộ / Giáo viên (User)'}
             {activeAccountProfile.department ? ` · ${activeAccountProfile.department}` : ''}
           </p>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-            Tiến độ công việc &amp; Đánh giá KPI
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+              Tiến độ công việc &amp; Đánh giá KPI
+            </h1>
+            {isSyncing && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+                <Loader2 className="w-3 h-3 animate-spin text-[#C1272D]" />
+                <span>Đang đồng bộ...</span>
+              </span>
+            )}
+          </div>
           <p className="text-sm text-slate-500 mt-1">
             {isAdmin
               ? 'Giao việc đích danh, kiểm tra báo cáo tiến độ, phê duyệt kết quả và xếp hạng KPI toàn trường.'
@@ -605,6 +684,70 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
           )}
         </div>
       </div>
+
+      {/* Non-blocking sync / permission notice */}
+      {syncNotice && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 flex items-start sm:items-center justify-between gap-3 text-xs text-amber-900">
+          <div className="flex items-start sm:items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="leading-relaxed">{syncNotice}</span>
+          </div>
+          {onDismissSyncNotice && (
+            <button
+              type="button"
+              onClick={onDismissSyncNotice}
+              className="text-[11px] font-bold text-amber-800 hover:underline shrink-0"
+            >
+              Ẩn
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Owner Welcome Strip (System Admin Only) */}
+      {isSystemAdmin && (
+        <div className="rounded-2xl border border-red-200 bg-gradient-to-r from-red-50 via-white to-amber-50/70 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-[#C1272D] text-white flex items-center justify-center shrink-0 shadow-xs">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-100 text-[#C1272D] text-[11px] font-bold">
+                  Admin hệ thống
+                </span>
+                <span className="text-xs font-mono text-slate-600 truncate">
+                  {normalizeEmail(user.email)}
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm text-slate-700 mt-1">
+                Đang có{' '}
+                <strong className="font-mono text-slate-900">
+                  {kpiAccounts.filter((a) => a.role === 'admin' && a.isActive !== false && !isSystemAdminEmail(a.email)).length}
+                </strong>{' '}
+                tài khoản Admin (Hiệu trưởng) hoạt động và{' '}
+                <strong className="font-mono text-slate-900">
+                  {kpiAccounts.filter((a) => a.role === 'user').length}
+                </strong>{' '}
+                User trực thuộc.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAdminTab('system_admin')}
+            className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 ${
+              adminTab === 'system_admin'
+                ? 'bg-slate-900 text-white'
+                : 'bg-[#C1272D] hover:bg-[#A02025] text-white shadow-xs'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>Quản trị tài khoản admin</span>
+          </button>
+        </div>
+      )}
 
       {/* Sub-navigation Tabs */}
       <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
@@ -657,7 +800,7 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
                 }`}
               >
                 <ShieldAlert className="w-4 h-4" />
-                <span>Quản trị Hệ thống</span>
+                <span>Quản trị tài khoản admin</span>
               </button>
             )}
           </>
@@ -693,24 +836,28 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
 
       {/* ==================== TAB: SYSTEM ADMIN (OWNER ONLY) ==================== */}
       {isSystemAdmin && adminTab === 'system_admin' && (
-        <SystemAdminPanel
-          systemAdminUser={user}
-          allAccounts={kpiAccounts}
-          allAssignments={kpiAssignments}
-          revokedAdmins={revokedAdmins}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={<TabLoadingFallback label="Đang mở Quản trị tài khoản admin..." />}>
+          <LazySystemAdminPanel
+            systemAdminUser={user}
+            allAccounts={kpiAccounts}
+            allAssignments={kpiAssignments}
+            revokedAdmins={revokedAdmins}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
 
       {/* ==================== TAB: ANALYTICS ==================== */}
       {((isAdmin && adminTab === 'analytics') || (isUser && userTab === 'analytics')) && (
-        <KpiAnalyticsPanel
-          mode={isAdmin ? 'admin' : 'user'}
-          currentAccount={activeAccountProfile}
-          allAccounts={kpiAccounts}
-          assignments={kpiAssignments}
-          onNotify={onNotify}
-        />
+        <Suspense fallback={<TabLoadingFallback label="Đang tải biểu đồ thống kê KPI..." />}>
+          <LazyKpiAnalyticsPanel
+            mode={isAdmin ? 'admin' : 'user'}
+            currentAccount={activeAccountProfile}
+            allAccounts={kpiAccounts}
+            assignments={kpiAssignments}
+            onNotify={onNotify}
+          />
+        </Suspense>
       )}
 
       {/* ==================== TAB: ADMIN ACCOUNTS ==================== */}
@@ -1140,237 +1287,75 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              {filteredAssignments.map((assignment) => {
-                const isRejected = assignment.status === 'rejected';
-                const isApproved = assignment.status === 'approved';
-                const isSubmitted = assignment.status === 'submitted';
+              {paginatedAssignments.map((assignment) => (
+                <KpiAssignmentCard
+                  key={assignment.id}
+                  assignment={assignment}
+                  isAdmin={isAdmin}
+                  isUser={isUser}
+                  onEdit={handleEditAssignment}
+                  onDelete={handleDeleteAssignment}
+                  onReview={handleReviewAssignment}
+                  onAccept={handleAcceptAssignment}
+                  onReport={handleReportAssignment}
+                />
+              ))}
 
-                return (
-                  <article
-                    key={assignment.id}
-                    id={`kpi-card-${assignment.id}`}
-                    className={`bg-white rounded-2xl border p-5 space-y-4 transition-shadow hover:shadow-sm ${
-                      isRejected ? 'border-red-300' : 'border-slate-200'
-                    }`}
-                  >
-                    {/* Rejection Alert Callout for User (or Admin reference) */}
-                    {isRejected && assignment.latestReview?.rejectionReason && (
-                      <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex items-start gap-3">
-                        <AlertTriangle className="w-4 h-4 text-[#C1272D] shrink-0 mt-0.5" />
-                        <div className="min-w-0 text-xs">
-                          <p className="font-bold text-red-900">
-                            Hiệu trưởng đã từ chối kết quả (Lần {assignment.rejectionCount}) — Yêu cầu điều chỉnh &amp; nộp lại:
-                          </p>
-                          <p className="text-sm text-red-800 mt-1 whitespace-pre-wrap">
-                            {assignment.latestReview.rejectionReason}
-                          </p>
-                        </div>
-                      </div>
-                    )}
+              {/* Pagination bar — keeps DOM lightweight at 20 rows/page default */}
+              <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-600">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>
+                    Hiển thị{' '}
+                    <strong className="font-mono text-slate-900">
+                      {pageSize > 0
+                        ? `${(safeCurrentPage - 1) * pageSize + 1}–${Math.min(
+                            safeCurrentPage * pageSize,
+                            filteredAssignments.length
+                          )}`
+                        : filteredAssignments.length}
+                    </strong>{' '}
+                    / <strong className="font-mono text-slate-900">{filteredAssignments.length}</strong> công việc
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">|</span>
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Mỗi trang:</span>
+                    <select
+                      value={pageSize}
+                      onChange={(e) => setPageSize(Number(e.target.value))}
+                      className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700"
+                    >
+                      <option value={20}>20</option>
+                      <option value={40}>40</option>
+                      <option value={50}>50</option>
+                      <option value={0}>Tất cả</option>
+                    </select>
+                  </label>
+                </div>
 
-                    {/* Top Row: Clean unboxed metadata + Title */}
-                    <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                          <span className={`font-bold ${STATUS_STYLE_MAP[assignment.status]}`}>
-                            {STATUS_LABELS[assignment.status]}
-                          </span>
-                          <span className="text-slate-300" aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-                            <Flag className={`w-3.5 h-3.5 ${assignment.priority === 'high' ? 'text-[#C1272D]' : assignment.priority === 'medium' ? 'text-amber-600' : 'text-slate-400'}`} />
-                            Ưu tiên {PRIORITY_LABELS[assignment.priority]}
-                          </span>
-                          <span className="text-slate-300" aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1 text-slate-600 tabular-nums">
-                            <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                            {safeFormatDate(assignment.startDate)} – {safeFormatDate(assignment.dueDate)}
-                          </span>
-                          {isAdmin && (
-                            <>
-                              <span className="text-slate-300" aria-hidden="true">·</span>
-                              <span className="font-medium text-slate-700">
-                                Người nhận: <strong>{assignment.assigneeName}</strong> ({assignment.assigneeEmail})
-                              </span>
-                            </>
-                          )}
-                        </div>
-                        <h3 className="text-base sm:text-lg font-bold text-slate-900 leading-snug">
-                          {assignment.title}
-                        </h3>
-                        <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-wrap">
-                          {assignment.description}
-                        </p>
-                      </div>
-
-                      {/* Score Display when Approved */}
-                      {isApproved && typeof assignment.latestReview?.kpiScore === 'number' && (
-                        <div className="shrink-0 px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-center min-w-[100px]">
-                          <p className="text-[11px] font-semibold text-emerald-800">Điểm KPI</p>
-                          <p className="text-2xl font-extrabold text-emerald-700 font-mono tabular-nums">
-                            {assignment.latestReview.kpiScore}
-                          </p>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Link & Admin Attachments */}
-                    {(assignment.linkUrl || assignment.attachments.length > 0) && (
-                      <div className="space-y-2 pt-2 border-t border-slate-100">
-                        {assignment.linkUrl && (
-                          <button
-                            type="button"
-                            onClick={() => openSafeExternalLink(assignment.linkUrl)}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C1272D] hover:underline break-all text-left"
-                          >
-                            <Link2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{assignment.linkUrl}</span>
-                            <ExternalLink className="w-3 h-3 shrink-0" />
-                          </button>
-                        )}
-                        {assignment.attachments.length > 0 && (
-                          <div>
-                            <p className="text-[11px] font-semibold text-slate-500 mb-1.5 flex items-center gap-1">
-                              <Paperclip className="w-3 h-3" />
-                              Tệp đính kèm từ Hiệu trưởng ({assignment.attachments.length})
-                            </p>
-                            <KpiAttachmentList attachments={assignment.attachments} compact />
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Approved Note or Latest Report Summary */}
-                    {isApproved && assignment.latestReview?.adminNote && (
-                      <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs text-emerald-900">
-                        <strong>Nhận xét của Hiệu trưởng:</strong> {assignment.latestReview.adminNote}
-                      </div>
-                    )}
-
-                    {assignment.latestReport && (
-                      <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-                        <span>
-                          Báo cáo mới nhất ({safeFormatDate(assignment.latestReport.reportDate)}):{' '}
-                          <strong className="text-slate-900 font-mono tabular-nums">
-                            {assignment.latestReport.progressPercent}%
-                          </strong>
-                          {assignment.latestReport.attachments.length > 0
-                            ? ` · ${assignment.latestReport.attachments.length} file minh chứng`
-                            : ''}
-                        </span>
-                        {assignment.latestReport.reportLinkUrl && (
-                          <button
-                            type="button"
-                            onClick={() => openSafeExternalLink(assignment.latestReport?.reportLinkUrl)}
-                            className="inline-flex items-center gap-1 text-blue-700 font-semibold hover:underline"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Mở link minh chứng</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Actions Row */}
-                    <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                        {isSubmitted && isUser && (
-                          <span className="inline-flex items-center gap-1.5 font-semibold text-amber-800">
-                            <Clock className="w-3.5 h-3.5" />
-                            Đã nộp — Chờ Hiệu trưởng phê duyệt
-                          </span>
-                        )}
-                        {isApproved && (
-                          <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            Đã được Hiệu trưởng chấp nhận
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {isAdmin ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingAssignment(assignment);
-                                setShowAssignmentModal(true);
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                              <span>Sửa</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteAssignment(assignment)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-xs font-semibold text-[#C1272D]"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Xóa</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setReviewingAssignment(assignment)}
-                              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-bold text-white transition-colors ${
-                                isSubmitted
-                                  ? 'bg-[#C1272D] hover:bg-[#A02025]'
-                                  : 'bg-slate-800 hover:bg-slate-900'
-                              }`}
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>{isSubmitted ? 'Kiểm tra & Phê duyệt' : 'Xem chi tiết & Duyệt'}</span>
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            {assignment.status === 'assigned' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleAcceptAssignment(assignment)}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C1272D] hover:bg-[#A02025] text-xs font-bold text-white transition-colors"
-                              >
-                                <CheckCircle2 className="w-4 h-4" />
-                                <span>Tiếp nhận công việc</span>
-                              </button>
-                            )}
-                            {(assignment.status === 'accepted' || assignment.status === 'rejected') && (
-                              <button
-                                type="button"
-                                onClick={() => setReportingAssignment(assignment)}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#C1272D] hover:bg-[#A02025] text-xs font-bold text-white transition-colors"
-                              >
-                                <Send className="w-3.5 h-3.5" />
-                                <span>
-                                  {assignment.status === 'rejected'
-                                    ? 'Chỉnh sửa & Nộp lại báo cáo'
-                                    : 'Báo cáo tiến độ / Nộp kết quả'}
-                                </span>
-                              </button>
-                            )}
-                            {assignment.status === 'submitted' && (
-                              <button
-                                type="button"
-                                onClick={() => setReportingAssignment(assignment)}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                                <span>Cập nhật bổ sung báo cáo</span>
-                              </button>
-                            )}
-                            {assignment.status === 'approved' && (
-                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500">
-                                <XCircle className="w-3.5 h-3.5 hidden" />
-                                Hoàn tất
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </article>
-                );
-              })}
+                {pageSize > 0 && totalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={safeCurrentPage <= 1}
+                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 font-semibold text-slate-700"
+                    >
+                      Trước
+                    </button>
+                    <span className="px-2 font-mono font-semibold text-slate-800 tabular-nums">
+                      {safeCurrentPage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safeCurrentPage >= totalPages}
+                      onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 font-semibold text-slate-700"
+                    >
+                      Sau
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

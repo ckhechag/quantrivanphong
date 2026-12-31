@@ -48,9 +48,38 @@ import { generateId, getVietnamDateParts, parseDateFlexible, ensureHttpUrl } fro
 import { User } from '../types';
 
 import { driveService } from './driveService';
+import {
+  PRIMARY_SYSTEM_ADMIN_EMAIL,
+  getSystemAdminEmails,
+  isSystemAdminEmail,
+  isValidEmailFormat,
+  normalizeEmail,
+} from '../config/systemAdmin';
 
-const DEFAULT_SYSTEM_ADMINS = ['ckhechag@gmail.com'];
-const DEFAULT_BOOTSTRAP_ADMINS = ['ckhechag@gmail.com'];
+export {
+  PRIMARY_SYSTEM_ADMIN_EMAIL,
+  getSystemAdminEmails,
+  isSystemAdminEmail,
+  normalizeEmail,
+};
+
+export const FIRESTORE_RULES_PUBLISH_WARNING =
+  'Firestore trả về lỗi permission-denied. Vui lòng copy và Publish tệp firestore.rules mới lên Firebase Console (Rules). Tạm thời dữ liệu được lưu cục bộ để ứng dụng không gián đoạn.';
+
+export function isPermissionDeniedError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    code === 'permission-denied' ||
+    msg.includes('permission-denied') ||
+    msg.includes('Missing or insufficient permissions')
+  );
+}
+
+const DEFAULT_BOOTSTRAP_ADMINS = [PRIMARY_SYSTEM_ADMIN_EMAIL];
 
 const LOCAL_KEYS = {
   accounts: 'mywork_kpi_accounts_v1',
@@ -70,32 +99,8 @@ function notifyLocalListeners(channel: keyof typeof listeners) {
   listeners[channel].forEach((fn) => fn());
 }
 
-export function normalizeEmail(email?: string | null): string {
-  return (email || '').trim().toLowerCase();
-}
-
 export function isValidGmailAddress(email: string): boolean {
-  const clean = normalizeEmail(email);
-  return /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/.test(clean);
-}
-
-/**
- * Resolve System Admin (software owner) emails from VITE_SYSTEM_ADMIN_EMAILS
- * combined with the built-in owner default email.
- */
-export function getSystemAdminEmails(): string[] {
-  const raw = String(import.meta.env.VITE_SYSTEM_ADMIN_EMAILS || '');
-  const parsed = raw
-    .split(/[,;\s]+/)
-    .map((e) => normalizeEmail(e))
-    .filter((e) => isValidGmailAddress(e));
-  return Array.from(new Set([...DEFAULT_SYSTEM_ADMINS, ...parsed]));
-}
-
-export function isSystemAdminEmail(email?: string | null): boolean {
-  const clean = normalizeEmail(email);
-  if (!clean) return false;
-  return getSystemAdminEmails().includes(clean);
+  return isValidEmailFormat(email);
 }
 
 /**
@@ -133,6 +138,225 @@ export function resolveSystemRole(
   }
   if (isPrincipalAdminEmail(clean)) return 'admin';
   return null;
+}
+
+export interface ResolvedUserRoleResult {
+  systemRole: SystemRole | null;
+  kpiRole: KpiRole | null;
+  account: KpiAccount | null;
+  revokedRecord: RevokedAccountRecord | null;
+  rulesWarning?: string;
+}
+
+/**
+ * Strict 4-tier role resolution on Google login:
+ * 1) system_admin (ALWAYS includes ckhechag@gmail.com, bypasses revoked_admins, auto-syncs owner profile)
+ * 2) revoked_admins/{email} -> blocked immediately
+ * 3) kpi_accounts/{email} role='admin' & isActive=true -> Principal Admin
+ * 4) kpi_accounts/{email} role='user' & isActive=true -> also verifies tenantAdminEmail not revoked
+ * 5) null -> unregistered
+ */
+export async function resolveUserRole(user: User): Promise<ResolvedUserRoleResult> {
+  const cleanEmail = normalizeEmail(user.email);
+  if (!cleanEmail) {
+    return { systemRole: null, kpiRole: null, account: null, revokedRecord: null };
+  }
+
+  let rulesWarning: string | undefined;
+
+  // Priority 1: Locked System Admin (always ckhechag@gmail.com + VITE_SYSTEM_ADMIN_EMAILS)
+  if (isSystemAdminEmail(cleanEmail)) {
+    const now = Date.now();
+    const tasks: Promise<unknown>[] = [getKpiAccountByEmail(user, cleanEmail)];
+    if (canSyncKpiWithFirestore(user)) {
+      tasks.push(
+        setDoc(
+          doc(db, 'system_admins', cleanEmail),
+          sanitizeFirestoreData({
+            id: cleanEmail,
+            email: cleanEmail,
+            fullName: (user.name || 'Admin hệ thống').slice(0, 200),
+            role: 'system_admin',
+            ...(user.id && user.id !== 'guest' ? { userUid: user.id } : {}),
+            lastLoginAt: now,
+            updatedAt: now,
+          }),
+          { merge: true }
+        )
+      );
+    }
+
+    const results = await Promise.allSettled(tasks);
+    let existingOwner: KpiAccount | null = null;
+    if (results[0].status === 'fulfilled') {
+      existingOwner = results[0].value as KpiAccount | null;
+    } else if (isPermissionDeniedError(results[0].reason)) {
+      rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
+    }
+    if (results[1] && results[1].status === 'rejected' && isPermissionDeniedError(results[1].reason)) {
+      rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
+    }
+
+    if (existingOwner) {
+      void markKpiAccountActivated(user, existingOwner);
+    }
+
+    return {
+      systemRole: 'system_admin',
+      kpiRole: 'admin',
+      account: existingOwner,
+      revokedRecord: null,
+      rulesWarning,
+    };
+  }
+
+  // Priority 2, 3 & 4: Check revoked_admins and kpi_accounts IN PARALLEL (1 round-trip)
+  const [revokedRes, accountRes] = await Promise.allSettled([
+    checkIfEmailRevoked(user, cleanEmail),
+    getKpiAccountByEmail(user, cleanEmail),
+  ]);
+
+  if (revokedRes.status === 'fulfilled' && revokedRes.value) {
+    return { systemRole: null, kpiRole: null, account: null, revokedRecord: revokedRes.value };
+  }
+  if (revokedRes.status === 'rejected' && isPermissionDeniedError(revokedRes.reason)) {
+    rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
+  }
+
+  let accountDoc: KpiAccount | null = null;
+  if (accountRes.status === 'fulfilled') {
+    accountDoc = accountRes.value;
+  } else if (isPermissionDeniedError(accountRes.reason)) {
+    rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
+  }
+
+  if (accountDoc) {
+    if (accountDoc.role === 'admin' && accountDoc.isActive) {
+      void markKpiAccountActivated(user, accountDoc);
+      return {
+        systemRole: 'admin',
+        kpiRole: 'admin',
+        account: accountDoc,
+        revokedRecord: null,
+        rulesWarning,
+      };
+    }
+
+    if (accountDoc.role === 'user' && accountDoc.isActive) {
+      const tenantEmail = normalizeEmail(accountDoc.tenantAdminEmail);
+      if (tenantEmail && tenantEmail !== cleanEmail) {
+        try {
+          const tenantRevoked = await checkIfEmailRevoked(user, tenantEmail);
+          if (tenantRevoked) {
+            return {
+              systemRole: null,
+              kpiRole: null,
+              account: null,
+              revokedRecord: tenantRevoked,
+              rulesWarning,
+            };
+          }
+        } catch {
+          // proceed safely if offline
+        }
+      }
+      void markKpiAccountActivated(user, accountDoc);
+      return {
+        systemRole: 'user',
+        kpiRole: 'user',
+        account: accountDoc,
+        revokedRecord: null,
+        rulesWarning,
+      };
+    }
+
+    return {
+      systemRole: null,
+      kpiRole: null,
+      account: accountDoc,
+      revokedRecord: null,
+      rulesWarning,
+    };
+  }
+
+  // Fallback for VITE_PRINCIPAL_ADMIN_EMAILS if explicitly configured
+  if (isPrincipalAdminEmail(cleanEmail)) {
+    return {
+      systemRole: 'admin',
+      kpiRole: 'admin',
+      account: null,
+      revokedRecord: null,
+      rulesWarning,
+    };
+  }
+
+  return {
+    systemRole: null,
+    kpiRole: null,
+    account: null,
+    revokedRecord: null,
+    rulesWarning,
+  };
+}
+
+export interface KpiUserCache {
+  accounts?: KpiAccount[];
+  assignments?: KpiAssignment[];
+  notifications?: KpiNotification[];
+  revokedAdmins?: RevokedAccountRecord[];
+  role?: KpiRole | null;
+  account?: KpiAccount | null;
+  updatedAt?: number;
+}
+
+function getKpiCacheKey(email: string): string {
+  return `kpi_cache_${normalizeEmail(email)}`;
+}
+
+export function readKpiUserCache(email?: string | null): KpiUserCache | null {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail) return null;
+  try {
+    const raw = localStorage.getItem(getKpiCacheKey(cleanEmail));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as KpiUserCache;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeKpiUserCache(email: string | null | undefined, patch: Partial<KpiUserCache>): void {
+  const cleanEmail = normalizeEmail(email);
+  if (!cleanEmail) return;
+  try {
+    const prev = readKpiUserCache(cleanEmail) || {};
+    // Strip heavy base64 dataUrl blobs before caching to keep localStorage fast & under quota
+    const nextAssignments = patch.assignments
+      ? patch.assignments.map((a) => ({
+          ...a,
+          attachments: (a.attachments || []).map(({ dataUrl: _drop, ...rest }) => rest),
+          latestReport: a.latestReport
+            ? {
+                ...a.latestReport,
+                attachments: (a.latestReport.attachments || []).map(
+                  ({ dataUrl: _drop, ...rest }) => rest
+                ),
+              }
+            : undefined,
+        }))
+      : prev.assignments;
+
+    const merged: KpiUserCache = {
+      ...prev,
+      ...patch,
+      assignments: nextAssignments,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(getKpiCacheKey(cleanEmail), JSON.stringify(merged));
+  } catch {
+    // Ignore storage quota errors safely
+  }
 }
 
 /**
@@ -591,11 +815,25 @@ export async function saveKpiAccount(
         await updateDoc(doc(db, 'kpi_accounts', cleanEmail), updateFields);
       }
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        // Keep local record saved so UI stays responsive while owner publishes firestore.rules
+        console.warn(FIRESTORE_RULES_PUBLISH_WARNING, err);
+        throw Object.assign(new Error(FIRESTORE_RULES_PUBLISH_WARNING), {
+          code: 'permission-denied',
+          savedLocally: true,
+        });
+      }
       if (!isNew) {
         try {
           await setDoc(doc(db, 'kpi_accounts', cleanEmail), payload);
           return account;
         } catch (innerErr) {
+          if (isPermissionDeniedError(innerErr)) {
+            throw Object.assign(new Error(FIRESTORE_RULES_PUBLISH_WARNING), {
+              code: 'permission-denied',
+              savedLocally: true,
+            });
+          }
           handleFirestoreError(innerErr, OperationType.WRITE, path);
         }
       }
@@ -695,8 +933,8 @@ export function subscribeKpiAccounts(
   if (canSyncKpiWithFirestore(user)) {
     if (isAdmin || isSysAdmin) {
       const q = isSysAdmin
-        ? query(collection(db, 'kpi_accounts'), limit(500))
-        : query(collection(db, 'kpi_accounts'), where('tenantAdminEmail', '==', cleanEmail), limit(300));
+        ? query(collection(db, 'kpi_accounts'), limit(200))
+        : query(collection(db, 'kpi_accounts'), where('tenantAdminEmail', '==', cleanEmail), limit(200));
       return onSnapshot(
         q,
         (snap) => {
@@ -1393,10 +1631,10 @@ export function subscribeKpiAssignments(
   if (canSyncKpiWithFirestore(user)) {
     const colRef = collection(db, 'kpi_assignments');
     const q = isSysAdmin
-      ? query(colRef, limit(500))
+      ? query(colRef, limit(200))
       : isAdmin
-      ? query(colRef, where('adminEmail', '==', cleanEmail), limit(500))
-      : query(colRef, where('assigneeEmail', '==', cleanEmail), limit(300));
+      ? query(colRef, where('adminEmail', '==', cleanEmail), limit(200))
+      : query(colRef, where('assigneeEmail', '==', cleanEmail), limit(200));
 
     return onSnapshot(
       q,
@@ -1540,7 +1778,8 @@ export async function deleteKpiNotification(user: User, notificationId: string):
 
 export function subscribeKpiNotifications(
   user: User,
-  onData: (notifications: KpiNotification[]) => void
+  onData: (notifications: KpiNotification[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const cleanEmail = normalizeEmail(user.email);
   if (!cleanEmail) {
@@ -1569,7 +1808,8 @@ export function subscribeKpiNotifications(
         onData(sorted);
       },
       (err) => {
-        console.warn('Lỗi đồng bộ thông báo KPI:', err);
+        console.warn('[KPI Sync Warning] notifications:', err);
+        onError?.(err);
         const local = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
         onData(sortFn(local.filter((n) => normalizeEmail(n.recipientEmail) === cleanEmail)));
       }
@@ -1709,7 +1949,8 @@ export function subscribeRevokedAccount(
 
 export function subscribeRevokedAdmins(
   user: User,
-  onData: (records: RevokedAccountRecord[]) => void
+  onData: (records: RevokedAccountRecord[]) => void,
+  onError?: (err: unknown) => void
 ): Unsubscribe {
   const sortFn = (list: RevokedAccountRecord[]) =>
     [...list].sort((a, b) => (b.revokedAt || 0) - (a.revokedAt || 0));
@@ -1725,7 +1966,9 @@ export function subscribeRevokedAdmins(
         safeLocalSave(LOCAL_KEYS.revokedAdmins, sorted);
         onData(sorted);
       },
-      () => {
+      (err) => {
+        console.warn('[KPI Sync Warning] revoked_admins:', err);
+        onError?.(err);
         onData(sortFn(safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, [])));
       }
     );
@@ -1778,6 +2021,11 @@ export async function createOrUpdateAdminBySystemAdmin(
   const cleanEmail = normalizeEmail(input.email);
   if (!isValidGmailAddress(cleanEmail)) {
     throw new Error('Địa chỉ Gmail không hợp lệ.');
+  }
+  if (isNew && isSystemAdminEmail(cleanEmail)) {
+    throw new Error(
+      `Không thể thêm trùng tài khoản Chủ sở hữu hệ thống (${cleanEmail}). Tài khoản này đã có toàn quyền tối cao.`
+    );
   }
   if (!input.fullName.trim()) {
     throw new Error('Vui lòng nhập Họ tên Hiệu trưởng.');

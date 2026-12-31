@@ -20,11 +20,16 @@ import { execFileSync } from 'node:child_process';
  *   - src-tauri/icons/32x32.png    (32x32 RGBA)
  *   - src-tauri/icons/128x128.png  (128x128 RGBA)
  *   - src-tauri/icons/128x128@2x.png (256x256 RGBA)
+ *   - public/icons/icon-192.png        (192x192 RGBA rounded white bg)
+ *   - public/icons/icon-512.png        (512x512 RGBA rounded white bg)
+ *   - public/icons/icon-maskable-512.png (512x512 full-bleed #FFFFFF, logo scaled to 78% safe zone)
+ *   - public/icons/apple-touch-icon.png  (180x180 solid #FFFFFF)
  */
 
 const ROOT = process.cwd();
 const BUILD_DIR = path.join(ROOT, 'build');
 const PUBLIC_DIR = path.join(ROOT, 'public');
+const PUBLIC_ICONS_DIR = path.join(PUBLIC_DIR, 'icons');
 const TAURI_ICONS_DIR = path.join(ROOT, 'src-tauri', 'icons');
 
 const SOURCE_CANDIDATES = [
@@ -51,6 +56,11 @@ const OUT_TAURI_PNG = path.join(TAURI_ICONS_DIR, 'icon.png');
 const OUT_TAURI_32 = path.join(TAURI_ICONS_DIR, '32x32.png');
 const OUT_TAURI_128 = path.join(TAURI_ICONS_DIR, '128x128.png');
 const OUT_TAURI_256 = path.join(TAURI_ICONS_DIR, '128x128@2x.png');
+
+const OUT_PWA_192 = path.join(PUBLIC_ICONS_DIR, 'icon-192.png');
+const OUT_PWA_512 = path.join(PUBLIC_ICONS_DIR, 'icon-512.png');
+const OUT_PWA_MASKABLE_512 = path.join(PUBLIC_ICONS_DIR, 'icon-maskable-512.png');
+const OUT_APPLE_TOUCH = path.join(PUBLIC_ICONS_DIR, 'apple-touch-icon.png');
 
 const LEGACY_GENERATOR = path.join(ROOT, 'scripts', 'generate-icon.mjs');
 
@@ -143,8 +153,18 @@ function createSquircleMaskSvg(size, radiusRatio) {
 }
 
 async function generateFromLogoSource(source) {
-  const sharpModule = await import('sharp');
-  const sharp = sharpModule.default || sharpModule;
+  let sharp;
+  try {
+    const sharpModule = await import('sharp');
+    sharp = sharpModule.default || sharpModule;
+  } catch (err) {
+    console.warn(
+      '[ensure-icon] Không thể nạp sharp — giữ nguyên các bộ icon hiện có để không gián đoạn build:',
+      err instanceof Error ? err.message : err
+    );
+    await ensurePwaIconsFallback();
+    return;
+  }
 
   // Read full source into memory first so overwriting public/logo.png is safe
   const sourceBuf = fs.readFileSync(source.abs);
@@ -152,6 +172,7 @@ async function generateFromLogoSource(source) {
 
   fs.mkdirSync(BUILD_DIR, { recursive: true });
   fs.mkdirSync(PUBLIC_DIR, { recursive: true });
+  fs.mkdirSync(PUBLIC_ICONS_DIR, { recursive: true });
   fs.mkdirSync(TAURI_ICONS_DIR, { recursive: true });
 
   const pad = Math.round(MASTER_SIZE * PADDING_RATIO);
@@ -245,11 +266,90 @@ async function generateFromLogoSource(source) {
     throw new Error(`Xác thực src-tauri/icons/icon.ico thất bại: ${check.reason}`);
   }
 
-  console.log(`Đã sinh bộ icon MY WORK (Web + Tauri v2) từ ${source.rel}`);
+  // PWA icons (192x192 rounded, 512x512 rounded, 512x512 maskable safe-zone 78%, 180x180 solid apple-touch-icon)
+  const pwa192Buf = await sharp(masterBuffer)
+    .resize(192, 192, { kernel: sharp.kernel.lanczos3 })
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+
+  const maskableInnerSize = Math.round(MASTER_SIZE * 0.78);
+  const maskableOffset = Math.round((MASTER_SIZE - maskableInnerSize) / 2);
+  const maskableInnerBuf = await sharp(sourceBuf)
+    .rotate()
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .resize(maskableInnerSize, maskableInnerSize, {
+      fit: 'contain',
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+      kernel: sharp.kernel.lanczos3,
+    })
+    .png()
+    .toBuffer();
+  const pwaMaskable512Buf = await sharp({
+    create: {
+      width: MASTER_SIZE,
+      height: MASTER_SIZE,
+      channels: 4,
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    },
+  })
+    .composite([{ input: maskableInnerBuf, top: maskableOffset, left: maskableOffset }])
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+
+  const appleSize = 180;
+  const applePad = Math.round(appleSize * 0.08);
+  const appleInnerSize = appleSize - applePad * 2;
+  const appleInnerBuf = await sharp(sourceBuf)
+    .rotate()
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .resize(appleInnerSize, appleInnerSize, {
+      fit: 'contain',
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+      kernel: sharp.kernel.lanczos3,
+    })
+    .png()
+    .toBuffer();
+  const appleTouchBuf = await sharp({
+    create: {
+      width: appleSize,
+      height: appleSize,
+      channels: 4,
+      background: { r: 255, g: 255, b: 255, alpha: 1 },
+    },
+  })
+    .composite([{ input: appleInnerBuf, top: applePad, left: applePad }])
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+
+  fs.writeFileSync(OUT_PWA_192, pwa192Buf);
+  fs.writeFileSync(OUT_PWA_512, masterBuffer);
+  fs.writeFileSync(OUT_PWA_MASKABLE_512, pwaMaskable512Buf);
+  fs.writeFileSync(OUT_APPLE_TOUCH, appleTouchBuf);
+
+  console.log(`Đã sinh bộ icon MY WORK (Web + PWA + Tauri v2) từ ${source.rel}`);
   console.log(`  - src-tauri/icons/icon.ico (${check.bytes} bytes, ${check.count} kích thước)`);
   console.log(`  - src-tauri/icons/icon.png (512x512, ${masterBuffer.length} bytes)`);
   console.log(`  - src-tauri/icons/32x32.png / 128x128.png / 128x128@2x.png`);
+  console.log(`  - public/icons/icon-192.png (${pwa192Buf.length} bytes), icon-512.png (${masterBuffer.length} bytes)`);
+  console.log(`  - public/icons/icon-maskable-512.png (${pwaMaskable512Buf.length} bytes), apple-touch-icon.png (${appleTouchBuf.length} bytes)`);
   console.log(`  - build/icon.ico, build/icon.png, build/tray-icon.png, public/favicon.ico`);
+}
+
+async function ensurePwaIconsFallback() {
+  fs.mkdirSync(PUBLIC_ICONS_DIR, { recursive: true });
+  const fallbackSrc = fs.existsSync(OUT_ICON_PNG)
+    ? OUT_ICON_PNG
+    : fs.existsSync(OUT_PUBLIC_LOGO)
+    ? OUT_PUBLIC_LOGO
+    : null;
+  if (!fallbackSrc) return;
+  for (const outPath of [OUT_PWA_192, OUT_PWA_512, OUT_PWA_MASKABLE_512, OUT_APPLE_TOUCH]) {
+    if (!fs.existsSync(outPath)) {
+      fs.copyFileSync(fallbackSrc, outPath);
+    }
+  }
 }
 
 async function runFallbackIfNeeded() {
@@ -271,6 +371,7 @@ async function runFallbackIfNeeded() {
     if (!fs.existsSync(OUT_TRAY_PNG)) fs.copyFileSync(OUT_ICON_PNG, OUT_TRAY_PNG);
     if (!fs.existsSync(OUT_PUBLIC_LOGO)) fs.copyFileSync(OUT_ICON_PNG, OUT_PUBLIC_LOGO);
   }
+  await ensurePwaIconsFallback();
 }
 
 async function main() {

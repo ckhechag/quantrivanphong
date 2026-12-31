@@ -18,10 +18,15 @@ import type {
  */
 export function isTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  const proto = window.location.protocol.toLowerCase();
   return (
     isTauri() ||
     '__TAURI_INTERNALS__' in window ||
-    '__TAURI__' in window
+    '__TAURI__' in window ||
+    proto === 'tauri:' ||
+    host === 'tauri.localhost' ||
+    host.endsWith('.tauri.localhost')
   );
 }
 
@@ -31,10 +36,15 @@ export function isTauriRuntime(): boolean {
  */
 export function isDesktopRuntime(): boolean {
   if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  const proto = window.location.protocol.toLowerCase();
   return (
     isTauri() ||
     '__TAURI_INTERNALS__' in window ||
     '__TAURI__' in window ||
+    proto === 'tauri:' ||
+    host === 'tauri.localhost' ||
+    host.endsWith('.tauri.localhost') ||
     Boolean(window.electronAPI?.isElectron)
   );
 }

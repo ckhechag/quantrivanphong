@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "MY WORK — Hành chính & Lịch Vạn Niên",
+  "short_name": "MY WORK",
+  "description": "Phần mềm MY WORK tích hợp 4 phân hệ: Tiến độ công việc & Đánh giá KPI nhà trường, Lịch Khmer (Chankitek), Quản lý công việc Task Pro và Quản lý văn bản đi & đến.",
+  "lang": "vi",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F8FAFC",
+  "theme_color": "#C1272D",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -3,8 +3,19 @@
   "identifier": "default",
   "description": "Default capabilities for MY WORK main desktop window",
   "windows": ["main"],
+  "local": true,
+  "remote": {
+    "urls": [
+      "http://tauri.localhost/*",
+      "https://tauri.localhost/*",
+      "tauri://localhost/*",
+      "http://localhost:3000/*",
+      "http://localhost:5173/*"
+    ]
+  },
   "permissions": [
     "core:default",
+    "core:event:default",
     "core:window:allow-minimize",
     "core:window:allow-maximize",
     "core:window:allow-unmaximize",

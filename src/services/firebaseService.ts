@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -9,7 +9,11 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import {
+  initializeFirestore,
   getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  enableNetwork,
   collection,
   doc,
   getDocs,
@@ -63,8 +67,21 @@ const fallbackConfig = firebaseConfig as {
   firestoreDatabaseId?: string;
 };
 
-const envStr = (value: unknown): string =>
-  typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
+const envStr = (value: unknown): string => {
+  if (typeof value !== 'string') return '';
+  const cleaned = value.replace(/[\r\n]+/g, '').trim();
+  if (!cleaned) return '';
+  const lower = cleaned.toLowerCase();
+  if (
+    lower.includes('your_') ||
+    lower.includes('placeholder') ||
+    lower === 'example.com' ||
+    lower.includes('your-project')
+  ) {
+    return '';
+  }
+  return cleaned;
+};
 
 const envProjectId = envStr(import.meta.env.VITE_FIREBASE_PROJECT_ID);
 const envDatabaseId = envStr(import.meta.env.VITE_FIREBASE_DATABASE_ID);
@@ -88,9 +105,38 @@ const resolvedFirebaseConfig = {
 const dbId =
   envDatabaseId || (usingDifferentProject ? undefined : fallbackConfig.firestoreDatabaseId);
 
-// Initialize Firebase single instance using the resolved database ID
-const app = initializeApp(resolvedFirebaseConfig);
-export const db = dbId ? getFirestore(app, dbId) : getFirestore(app);
+// Initialize Firebase single instance using the resolved database ID.
+// - persistentLocalCache + persistentMultipleTabManager: instant 5-20ms IndexedDB reads across tabs
+// - experimentalAutoDetectLongPolling: prevents 15-30s WebChannel stalls on school/office networks & WebView2
+const app = getApps().length > 0 ? getApp() : initializeApp(resolvedFirebaseConfig);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+        experimentalAutoDetectLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
+      dbId || undefined
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalAutoDetectLongPolling: true,
+          ignoreUndefinedProperties: true,
+        },
+        dbId || undefined
+      );
+    } catch {
+      return dbId ? getFirestore(app, dbId) : getFirestore(app);
+    }
+  }
+})();
 export const auth = getAuth(app);
 export const isFirebaseEnabled = Boolean(
   resolvedFirebaseConfig.projectId && resolvedFirebaseConfig.apiKey
@@ -113,6 +159,10 @@ export function isFirebaseAuthConfigValid(): boolean {
   return apiKey.length >= 20 && authDomain.includes('.');
 }
 
+export function getFirebaseProjectId(): string {
+  return resolvedFirebaseConfig.projectId.trim();
+}
+
 // Least-privilege & Incremental Authorization scopes
 export const BASE_SCOPES = ['openid', 'email', 'profile'];
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -133,12 +183,8 @@ function createGoogleProvider(
   }
   const params: Record<string, string> = {
     include_granted_scopes: 'true',
+    prompt: promptMode === 'consent' ? 'consent select_account' : 'select_account',
   };
-  if (promptMode === 'consent') {
-    params.prompt = 'consent select_account';
-  } else if (promptMode === 'select_account') {
-    params.prompt = 'select_account';
-  }
   provider.setCustomParameters(params);
   return provider;
 }
@@ -203,14 +249,49 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Validate connection on boot (non-blocking)
+function isOfflineFirestoreError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+  return code === 'unavailable' || msg.includes('the client is offline');
+}
+
+// Automatically re-enable Firestore network whenever the browser regains connectivity
+if (typeof window !== 'undefined' && isFirebaseEnabled) {
+  window.addEventListener('online', () => {
+    void enableNetwork(db).catch(() => {});
+  });
+}
+
+// Validate connection on boot (non-blocking, with retry for WebChannel -> long-polling fallback)
 async function testConnection() {
   if (!isFirebaseEnabled || !db) return;
+  if (!isFirebaseAuthConfigValid()) {
+    console.error('Cấu hình Firebase chưa hợp lệ. Vui lòng kiểm tra firebase-applet-config.json.');
+    return;
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Vui lòng kiểm tra cấu hình kết nối Firebase (client is offline).');
+    // permission-denied / not-found means server IS reachable and online
+    if (!isOfflineFirestoreError(error)) return;
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    try {
+      await enableNetwork(db);
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    } catch (retryError) {
+      if (isOfflineFirestoreError(retryError)) {
+        console.warn(
+          'Không thể kết nối trực tiếp Firestore ngay lúc khởi động (client is offline). Hệ thống sẽ tự động kết nối lại khi mạng ổn định.'
+        );
+      }
     }
   }
 }

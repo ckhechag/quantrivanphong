@@ -12,6 +12,7 @@
     "verify:khmer": "tsx scripts/verify-khmer-calendar.ts",
     "typecheck": "tsc --noEmit",
     "build:web": "vite build",
+    "build:vercel": "npm run ensure:icon && npm run build:web",
     "pack:ota": "node scripts/pack-ota.mjs",
     "build": "npm run ensure:icon && npm run build:web",
     "dist:win": "npm run verify:khmer && npm run typecheck && npm run build && npx tauri build --bundles nsis",

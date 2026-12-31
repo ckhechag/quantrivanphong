@@ -24,10 +24,6 @@ import {
   computeSchoolRanking,
   filterAssignmentsByPeriod,
 } from '../../services/kpiService';
-import {
-  exportKpiSchoolSummaryDocx,
-  exportKpiUserReportDocx,
-} from '../../utils/wordExport';
 import { getVietnamDateParts, safeFormatDate } from '../../utils/dateUtils';
 
 const ROMAN_Q: Record<number, string> = { 1: 'I', 2: 'II', 3: 'III', 4: 'IV' };
@@ -119,6 +115,9 @@ export const KpiAnalyticsPanel: React.FC<KpiAnalyticsPanelProps> = ({
   const handleExportWord = async () => {
     setIsExporting(true);
     try {
+      const { exportKpiSchoolSummaryDocx, exportKpiUserReportDocx } = await import(
+        '../../utils/wordExport'
+      );
       if (mode === 'admin') {
         await exportKpiSchoolSummaryDocx({
           rows: rankingRows,

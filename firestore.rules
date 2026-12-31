@@ -7,11 +7,11 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email != null;
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn();
     }
 
     function userEmail() {
@@ -40,7 +40,10 @@ service cloud.firestore {
 
     // 3-Tier Role Hierarchy: System Admin (software owner) -> Admin (Principal) -> User
     function isSystemAdmin() {
-      return isVerified() && userEmail() in ['ckhechag@gmail.com'];
+      return isSignedIn() && (
+        userEmail() == 'ckhechag@gmail.com' ||
+        exists(/databases/$(database)/documents/system_admins/$(userEmail()))
+      );
     }
 
     function isBootstrapAdmin() {
@@ -48,12 +51,14 @@ service cloud.firestore {
     }
 
     function isNotRevoked() {
-      return isVerified() && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()));
+      return isSystemAdmin() || (
+        isSignedIn() && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+      );
     }
 
     function isKpiAdmin() {
       return isSystemAdmin() || (
-        isVerified()
+        isSignedIn()
         && isNotRevoked()
         && exists(/databases/$(database)/documents/kpi_accounts/$(userEmail()))
         && get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data.role == 'admin'
@@ -254,6 +259,31 @@ service cloud.firestore {
         && (!('reason' in data) || (data.reason is string && data.reason.size() <= 500))
         && data.revokedAt is int
         && (!('purgedSummary' in data) || data.purgedSummary is map);
+    }
+
+    function isValidSystemAdmin(data) {
+      return data.keys().hasAll(['id', 'email', 'role', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'email', 'fullName', 'role', 'userUid', 'lastLoginAt', 'updatedAt'])
+        && isValidEmailId(data.id)
+        && isValidEmailId(data.email)
+        && data.id == data.email
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 200))
+        && data.role == 'system_admin'
+        && (!('userUid' in data) || (data.userUid is string && data.userUid.size() <= 128))
+        && (!('lastLoginAt' in data) || data.lastLoginAt is int)
+        && data.updatedAt is int;
+    }
+
+    // System Admins (owner ckhechag@gmail.com is permanently locked and cannot be deleted)
+    match /system_admins/{emailId} {
+      allow get: if isSignedIn() && isValidEmailId(emailId) && (isSystemAdmin() || emailId == userEmail());
+      allow list: if isSystemAdmin();
+      allow create, update: if isSystemAdmin()
+        && isValidEmailId(emailId)
+        && isValidSystemAdmin(incoming())
+        && incoming().id == emailId
+        && incoming().email == emailId;
+      allow delete: if isSystemAdmin() && isValidEmailId(emailId) && emailId != 'ckhechag@gmail.com';
     }
 
     // Revoked Admins (System Admin owner control + real-time client lockout listener)

@@ -37,10 +37,21 @@
 /* Electron Windows TitleBar drag support */
 :root {
   --doc-sticky-top: 64px;
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+  --sal: env(safe-area-inset-left, 0px);
+  --sar: env(safe-area-inset-right, 0px);
 }
 
 .windows-electron {
   --doc-sticky-top: 104px;
+}
+
+@media (max-width: 959px) {
+  body {
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
 }
 
 .app-drag-region {

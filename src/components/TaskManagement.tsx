@@ -47,7 +47,6 @@ import {
   safeFormatDate,
   sortTasksByStatusAndDate,
 } from '../utils/dateUtils';
-import { exportTasksDocx } from '../utils/wordExport';
 import { driveService } from '../services/driveService';
 import { calendarService } from '../services/calendarService';
 import { FileIcon } from './FileIcon';
@@ -248,6 +247,7 @@ export const TaskManagement: React.FC<TaskManagementProps> = ({
     setIsExporting(true);
     setExportProgress({ pct: 10, label: 'Đang chuẩn bị xuất báo cáo...' });
     try {
+      const { exportTasksDocx } = await import('../utils/wordExport');
       await exportTasksDocx(sortedTasks, user, agencyName, unitName, (pct, label) => {
         setExportProgress({ pct, label });
       });
