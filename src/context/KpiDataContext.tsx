@@ -19,6 +19,11 @@ import {
 } from '../types/kpi';
 import { db, ensureFirebaseAuthReady } from '../services/firebaseService';
 import {
+  FirebaseAudienceErrorInfo,
+  ensureDesktopFirebaseSessionSynced,
+  isDesktopRuntime,
+} from '../services/authService';
+import {
   KPI_COLLECTIONS,
   KpiDiagnosticError,
   canSyncKpiWithFirestore,
@@ -86,6 +91,7 @@ interface KpiDataProviderProps {
   isAuthenticated: boolean;
   onRevokedDetected: (record: RevokedAccountRecord) => void;
   onRulesWarning?: (message: string) => void;
+  onDesktopAudienceError?: (info: FirebaseAudienceErrorInfo & { errorMessage?: string | null }) => void;
   children: React.ReactNode;
 }
 
@@ -94,6 +100,7 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
   isAuthenticated,
   onRevokedDetected,
   onRulesWarning,
+  onDesktopAudienceError,
   children,
 }) => {
   const [kpiAccount, setKpiAccount] = useState<KpiAccount | null>(null);
@@ -117,12 +124,14 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
   const seenNativeNotifIdsRef = useRef<Set<string>>(new Set());
   const onRulesWarningRef = useRef(onRulesWarning);
   const onRevokedDetectedRef = useRef(onRevokedDetected);
+  const onDesktopAudienceErrorRef = useRef(onDesktopAudienceError);
   const lastRulesToastKeyRef = useRef<string>('');
   const selfHealedSessionRef = useRef<boolean>(false);
   const userRef = useRef(user);
 
   onRulesWarningRef.current = onRulesWarning;
   onRevokedDetectedRef.current = onRevokedDetected;
+  onDesktopAudienceErrorRef.current = onDesktopAudienceError;
   userRef.current = user;
 
   useEffect(() => {
@@ -211,7 +220,18 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     setIsSyncing(true);
     removeKpiUserCache(targetEmail);
     try {
-      const fbUser = await ensureFirebaseAuthReady(5000);
+      let fbUser = await ensureFirebaseAuthReady(5000);
+      if (!fbUser && isDesktopRuntime()) {
+        const recovered = await ensureDesktopFirebaseSessionSynced(activeUser);
+        if (recovered.synced) {
+          fbUser = await ensureFirebaseAuthReady(5000);
+        } else if (recovered.audienceError) {
+          onDesktopAudienceErrorRef.current?.({
+            ...recovered.audienceError,
+            errorMessage: recovered.errorMessage || null,
+          });
+        }
+      }
       if (!fbUser) {
         const msg =
           'Chưa có phiên xác thực Firebase Auth (unauthenticated) · Email Firebase Auth: (chưa có phiên Firebase Auth). Vui lòng đăng xuất và đăng nhập lại bằng Google.';
@@ -335,10 +355,23 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
 
     const startListeners = async () => {
       // STRICT GUARD: NEVER attach onSnapshot before Firebase Auth confirms a real session
-      const fbUser = await ensureFirebaseAuthReady(5000);
+      let fbUser = await ensureFirebaseAuthReady(5000);
       if (isEffectCancelled) return;
 
       const activeUser = userRef.current;
+      if (!fbUser && isDesktopRuntime()) {
+        const recovered = await ensureDesktopFirebaseSessionSynced(activeUser);
+        if (isEffectCancelled) return;
+        if (recovered.synced) {
+          fbUser = await ensureFirebaseAuthReady(5000);
+          if (isEffectCancelled) return;
+        } else if (recovered.audienceError) {
+          onDesktopAudienceErrorRef.current?.({
+            ...recovered.audienceError,
+            errorMessage: recovered.errorMessage || null,
+          });
+        }
+      }
       if (!fbUser || !canSyncKpiWithFirestore(activeUser)) {
         window.clearTimeout(safetyTimer);
         setIsInitialLoading(false);

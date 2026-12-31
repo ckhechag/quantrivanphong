@@ -201,6 +201,7 @@ async fn auth_sign_in(
     let res = state
         .auth
         .sign_in(
+            Some(app),
             None,
             Some(prompt.unwrap_or_else(|| "select_account".to_string())),
             None,
@@ -232,6 +233,7 @@ async fn google_auth_request_drive_scope(
     let res = state
         .auth
         .sign_in(
+            Some(app),
             Some(vec!["https://www.googleapis.com/auth/drive.file".to_string()]),
             Some("consent".to_string()),
             login_hint,
@@ -285,6 +287,13 @@ async fn auth_force_refresh_token(
 }
 
 #[tauri::command]
+async fn google_auth_refresh_session(
+    state: State<'_, Arc<AppState>>,
+) -> Result<RefreshResult, String> {
+    Ok(state.auth.get_valid_access_token(None, true).await)
+}
+
+#[tauri::command]
 async fn auth_reopen_pending_auth(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -292,7 +301,7 @@ async fn auth_reopen_pending_auth(
     let opener = app.clone();
     Ok(state
         .auth
-        .reopen_pending(move |url| {
+        .reopen_pending(Some(&app), move |url| {
             let _ = opener.opener().open_url(url, None::<&str>);
         })
         .await)
@@ -574,6 +583,7 @@ pub fn run() {
             auth_request_additional_scopes,
             auth_get_valid_access_token,
             auth_force_refresh_token,
+            google_auth_refresh_session,
             auth_reopen_pending_auth,
             auth_cancel_pending_auth,
             auth_sign_out,

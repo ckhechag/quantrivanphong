@@ -107,6 +107,7 @@ export interface ElectronAuthResult {
   account?: ElectronAuthAccount;
   user?: ElectronUserProfile;
   offline?: boolean;
+  clientId?: string;
 }
 
 export interface ElectronRefreshResult {
@@ -117,6 +118,7 @@ export interface ElectronRefreshResult {
   grantedScopes: string[];
   account?: ElectronAuthAccount;
   error?: string;
+  clientId?: string;
 }
 
 export interface ElectronAuthStatus {
@@ -200,6 +202,7 @@ export interface ElectronAPI {
     requestDriveScope?: (loginHint?: string) => Promise<ElectronAuthResult>;
     getValidAccessToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
     forceRefreshToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
+    refreshSession?: () => Promise<ElectronRefreshResult>;
     reopenPendingAuth: () => Promise<boolean>;
     cancelPendingAuth: () => Promise<void>;
     signOut: () => Promise<void>;

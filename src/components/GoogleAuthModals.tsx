@@ -16,11 +16,17 @@ import { User } from '../types';
 import { DRIVE_FILE_SCOPE } from '../services/authService';
 
 interface GoogleAuthWaitingModalProps {
+  title?: string;
+  message?: string;
+  showActions?: boolean;
   onReopen: () => void;
   onCancel: () => void;
 }
 
 export const GoogleAuthWaitingModal: React.FC<GoogleAuthWaitingModalProps> = ({
+  title,
+  message,
+  showActions = true,
   onReopen,
   onCancel,
 }) => (
@@ -45,14 +51,16 @@ export const GoogleAuthWaitingModal: React.FC<GoogleAuthWaitingModalProps> = ({
 
         <div className="space-y-2">
           <h2 className="text-base font-bold text-slate-900">
-            Đang chờ xác nhận trong cửa sổ đăng nhập Google...
+            {title || 'Đang chờ xác nhận trong cửa sổ đăng nhập Google...'}
           </h2>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Để tuân thủ chính sách bảo mật Google (RFC 8252 &amp; PKCE), MY WORK mở pop-up trình duyệt gọn nhẹ (Edge / Chrome) nằm ngay giữa ứng dụng. Xác nhận xong, pop-up sẽ tự đóng và phần mềm tự ghi nhớ phiên đăng nhập.
+            {message ||
+              'Để tuân thủ chính sách bảo mật Google (RFC 8252 & PKCE), MY WORK mở pop-up trình duyệt gọn nhẹ (Edge / Chrome) nằm ngay giữa ứng dụng. Xác nhận xong, pop-up sẽ tự đóng và phần mềm tự ghi nhớ phiên đăng nhập.'}
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-2">
+        {showActions && (
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-2">
           <button
             type="button"
             onClick={onReopen}
@@ -69,7 +77,8 @@ export const GoogleAuthWaitingModal: React.FC<GoogleAuthWaitingModalProps> = ({
             <X className="w-4 h-4" />
             Hủy đăng nhập
           </button>
-        </div>
+          </div>
+        )}
       </div>
     </motion.div>
   </motion.div>

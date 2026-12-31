@@ -27,6 +27,11 @@ export const FIREBASE_WEB_CONFIG_NOT_FOUND_MSG =
 
 export { BASE_SCOPES, DRIVE_FILE_SCOPE, isDesktopRuntime };
 
+export interface FirebaseAudienceErrorInfo {
+  audienceClientId: string;
+  firebaseProjectNumber: string | null;
+}
+
 export interface DualAuthResult {
   user: User;
   accessToken: string | null;
@@ -35,6 +40,8 @@ export interface DualAuthResult {
   firebaseSyncWarning?: string;
   firebaseAuthErrorCode?: string;
   firebaseAuthErrorMessage?: string;
+  firebaseAudienceError?: FirebaseAudienceErrorInfo | null;
+  desktopClientId?: string;
 }
 
 export interface DualAuthError {
@@ -47,6 +54,67 @@ export interface DesktopSessionReadyPayload {
   user: User;
   accessToken: string | null;
   grantedScopes: string[];
+  isSyncingFirebase?: boolean;
+}
+
+interface CachedDesktopAuthPayload {
+  user: User;
+  idToken?: string;
+  accessToken?: string;
+  grantedScopes: string[];
+  clientId?: string;
+}
+
+// In-memory only (cleared on sign-out) so "Thử đồng bộ lại ngay" needs zero re-login
+let lastDesktopAuthPayload: CachedDesktopAuthPayload | null = null;
+let silentRefreshInFlight: Promise<{
+  synced: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  audienceError?: FirebaseAudienceErrorInfo | null;
+}> | null = null;
+
+function isAudienceOrIdTokenError(code: string, message: string): boolean {
+  const lower = message.toLowerCase();
+  if (code === 'auth/invalid-credential' && (lower.includes('id_token') || lower.includes('audience'))) {
+    return true;
+  }
+  return (
+    lower.includes('id_token is not allowed') ||
+    lower.includes('its audience') ||
+    lower.includes('not authorized to be used in the project')
+  );
+}
+
+/**
+ * Extracts the OAuth 2.0 Desktop Client ID and Firebase project_number from
+ * Firebase Auth's `auth/invalid-credential` audience mismatch error message.
+ */
+export function extractFirebaseAudienceError(
+  message?: string | null,
+  fallbackClientId?: string | null
+): FirebaseAudienceErrorInfo | null {
+  const raw = (message || '').trim();
+  if (!raw && !fallbackClientId) return null;
+  const lower = raw.toLowerCase();
+  const looksLikeAudienceMismatch =
+    lower.includes('id_token') ||
+    lower.includes('audience') ||
+    lower.includes('not authorized to be used in the project') ||
+    lower.includes('safelist');
+  if (!looksLikeAudienceMismatch) return null;
+
+  const clientMatch =
+    raw.match(/audience\s*\([^)]*\)\s*is\s*([a-zA-Z0-9._-]+\.apps\.googleusercontent\.com)/i) ||
+    raw.match(/(\d+-[a-zA-Z0-9._-]+\.apps\.googleusercontent\.com)/i);
+  const projectMatch = raw.match(/project_number\s*:\s*(\d+)/i);
+
+  const audienceClientId = (clientMatch?.[1] || fallbackClientId || '').trim();
+  if (!audienceClientId) return null;
+  return {
+    audienceClientId,
+    firebaseProjectNumber: projectMatch?.[1] || null,
+  };
 }
 
 export function isElectronAuthAvailable(): boolean {
@@ -97,20 +165,25 @@ function mapElectronResultToUser(res: ElectronAuthResult): User {
 
 /**
  * Bridges tokens to Firebase Auth independently (non-blocking).
- * If Firebase is disabled or returns auth/configuration-not-found / auth/invalid-credential,
- * NEVER log out or throw — keep the verified Desktop Google session intact.
+ * Priority fallback:
+ *   1) GoogleAuthProvider.credential(idToken, accessToken)
+ *   2) If auth/invalid-credential mentions id_token / audience AND accessToken exists,
+ *      automatically retry GoogleAuthProvider.credential(null, accessToken).
+ * Confirms auth.currentUser.email matches baseUser.email before declaring synced.
  */
 async function tryBridgeFirebase(
   baseUser: User,
   idToken?: string,
   accessToken?: string,
-  grantedScopes?: string[]
+  grantedScopes?: string[],
+  desktopClientId?: string
 ): Promise<{
   user: User;
   firebaseSynced: boolean;
   firebaseSyncWarning?: string;
   firebaseAuthErrorCode?: string;
   firebaseAuthErrorMessage?: string;
+  firebaseAudienceError?: FirebaseAudienceErrorInfo | null;
 }> {
   if (!isFirebaseEnabled || !isFirebaseAuthConfigValid()) {
     const msg = 'Cấu hình Firebase Auth chưa hợp lệ hoặc chưa được bật.';
@@ -121,6 +194,7 @@ async function tryBridgeFirebase(
       firebaseSyncWarning: msg,
       firebaseAuthErrorCode: 'auth/config-invalid',
       firebaseAuthErrorMessage: msg,
+      firebaseAudienceError: null,
     };
   }
   if (!idToken && !accessToken) {
@@ -132,11 +206,33 @@ async function tryBridgeFirebase(
       firebaseSyncWarning: msg,
       firebaseAuthErrorCode: 'auth/missing-token',
       firebaseAuthErrorMessage: msg,
+      firebaseAudienceError: null,
     };
   }
+
+  const verifyMatchedEmail = (bridgedUser: User): boolean => {
+    const expected = (baseUser.email || '').trim().toLowerCase();
+    const actual = (auth?.currentUser?.email || bridgedUser.email || '').trim().toLowerCase();
+    if (!expected) return Boolean(actual);
+    return actual === expected;
+  };
+
+  let firstError: unknown = null;
   try {
     const bridged = await signInWithGoogleCredential(idToken, accessToken, grantedScopes);
-    console.info('[Firebase Auth Bridge] Đồng bộ Firebase Auth thành công:', {
+    if (!verifyMatchedEmail(bridged.user)) {
+      const msg = `Email phiên Firebase (${auth?.currentUser?.email || 'trống'}) không khớp với tài khoản Google (${baseUser.email}).`;
+      console.error('[Firebase Auth Bridge] Lệch email:', msg);
+      return {
+        user: baseUser,
+        firebaseSynced: false,
+        firebaseSyncWarning: msg,
+        firebaseAuthErrorCode: 'auth/email-mismatch',
+        firebaseAuthErrorMessage: msg,
+        firebaseAudienceError: null,
+      };
+    }
+    console.info('[Firebase Auth Bridge] Đồng bộ Firebase Auth thành công (id_token + access_token):', {
       uid: bridged.user.id,
       email: bridged.user.email,
     });
@@ -149,21 +245,95 @@ async function tryBridgeFirebase(
         accessToken: accessToken || bridged.user.accessToken,
       },
       firebaseSynced: true,
+      firebaseAudienceError: null,
     };
   } catch (err) {
+    firstError = err;
     const code = getFirebaseErrorCode(err) || 'auth/bridge-failed';
     const rawMsg = err instanceof Error ? err.message : String(err || 'Lỗi đồng bộ Firebase Auth');
+
+    // Automatic fallback: retry using access_token only if id_token audience was rejected
+    if (isAudienceOrIdTokenError(code, rawMsg) && idToken && accessToken) {
+      console.warn(
+        '[Firebase Auth Bridge] id_token bị từ chối do audience/safelist — đang tự động thử lại bằng access_token...'
+      );
+      try {
+        const fallbackBridged = await signInWithGoogleCredential(
+          undefined,
+          accessToken,
+          grantedScopes
+        );
+        if (!verifyMatchedEmail(fallbackBridged.user)) {
+          const mismatchMsg = `Email phiên Firebase (${auth?.currentUser?.email || 'trống'}) không khớp với tài khoản Google (${baseUser.email}).`;
+          return {
+            user: baseUser,
+            firebaseSynced: false,
+            firebaseSyncWarning: mismatchMsg,
+            firebaseAuthErrorCode: 'auth/email-mismatch',
+            firebaseAuthErrorMessage: mismatchMsg,
+            firebaseAudienceError: null,
+          };
+        }
+        console.info(
+          '[Firebase Auth Bridge] Đồng bộ Firebase Auth thành công qua fallback access_token:',
+          { uid: fallbackBridged.user.id, email: fallbackBridged.user.email }
+        );
+        return {
+          user: {
+            ...fallbackBridged.user,
+            name: fallbackBridged.user.name || baseUser.name,
+            email: fallbackBridged.user.email || baseUser.email,
+            picture: fallbackBridged.user.picture || baseUser.picture,
+            accessToken: accessToken || fallbackBridged.user.accessToken,
+          },
+          firebaseSynced: true,
+          firebaseAudienceError: null,
+        };
+      } catch (fallbackErr) {
+        const fbCode = getFirebaseErrorCode(fallbackErr) || code;
+        const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr || rawMsg);
+        const audienceError =
+          extractFirebaseAudienceError(fbMsg, desktopClientId) ||
+          extractFirebaseAudienceError(rawMsg, desktopClientId);
+        console.error('[Firebase Auth Bridge] Cả 2 cách đồng bộ đều thất bại:', {
+          firstError: rawMsg,
+          fallbackCode: fbCode,
+          fallbackMessage: fbMsg,
+          audienceError,
+        });
+        const warning =
+          fbCode === 'auth/configuration-not-found'
+            ? `${FIREBASE_DESKTOP_SYNC_WARNING} (${fbCode})`
+            : `Không thể đồng bộ phiên Google sang Firebase Auth (${fbCode}): ${fbMsg}`;
+        return {
+          user: baseUser,
+          firebaseSynced: false,
+          firebaseSyncWarning: warning,
+          firebaseAuthErrorCode: fbCode,
+          firebaseAuthErrorMessage: rawMsg,
+          firebaseAudienceError: audienceError,
+        };
+      }
+    }
+
+    const audienceError = extractFirebaseAudienceError(rawMsg, desktopClientId);
     const warning =
       code === 'auth/configuration-not-found'
         ? `${FIREBASE_DESKTOP_SYNC_WARNING} (${code})`
         : `Không thể đồng bộ phiên Google sang Firebase Auth (${code}): ${rawMsg}`;
-    console.error('[Firebase Auth Bridge] Thất bại:', { code, message: rawMsg });
+    console.error('[Firebase Auth Bridge] Thất bại:', {
+      code,
+      message: rawMsg,
+      firstError,
+      audienceError,
+    });
     return {
       user: baseUser,
       firebaseSynced: false,
       firebaseSyncWarning: warning,
       firebaseAuthErrorCode: code,
       firebaseAuthErrorMessage: rawMsg,
+      firebaseAudienceError: audienceError,
     };
   }
 }
@@ -263,11 +433,20 @@ export async function signInWithGoogleDualMode(options?: {
     setGrantedScopes(grantedScopes);
 
     const desktopUser = mapElectronResultToUser(res);
+    lastDesktopAuthPayload = {
+      user: desktopUser,
+      idToken: res.idToken,
+      accessToken: res.accessToken,
+      grantedScopes,
+      clientId: res.clientId,
+    };
 
+    // Notify caller that Desktop OAuth succeeded and Firebase Auth sync is now running
     options?.onDesktopSessionReady?.({
       user: desktopUser,
       accessToken: res.accessToken || null,
       grantedScopes,
+      isSyncingFirebase: true,
     });
 
     const {
@@ -276,7 +455,14 @@ export async function signInWithGoogleDualMode(options?: {
       firebaseSyncWarning,
       firebaseAuthErrorCode,
       firebaseAuthErrorMessage,
-    } = await tryBridgeFirebase(desktopUser, res.idToken, res.accessToken, grantedScopes);
+      firebaseAudienceError,
+    } = await tryBridgeFirebase(
+      desktopUser,
+      res.idToken,
+      res.accessToken,
+      grantedScopes,
+      res.clientId
+    );
 
     return {
       user,
@@ -286,6 +472,8 @@ export async function signInWithGoogleDualMode(options?: {
       firebaseSyncWarning,
       firebaseAuthErrorCode,
       firebaseAuthErrorMessage,
+      firebaseAudienceError,
+      desktopClientId: res.clientId,
     };
   }
 
@@ -342,18 +530,34 @@ export async function requestAdditionalGoogleScopes(
     if (grantedScopes.length) setGrantedScopes(grantedScopes);
 
     const desktopUser = mapElectronResultToUser(res);
+    lastDesktopAuthPayload = {
+      user: desktopUser,
+      idToken: res.idToken || lastDesktopAuthPayload?.idToken,
+      accessToken: res.accessToken || lastDesktopAuthPayload?.accessToken,
+      grantedScopes,
+      clientId: res.clientId || lastDesktopAuthPayload?.clientId,
+    };
 
     options?.onDesktopSessionReady?.({
       user: desktopUser,
       accessToken: res.accessToken || getAccessToken(),
       grantedScopes,
+      isSyncingFirebase: true,
     });
 
-    const { user, firebaseSynced, firebaseSyncWarning } = await tryBridgeFirebase(
+    const {
+      user,
+      firebaseSynced,
+      firebaseSyncWarning,
+      firebaseAuthErrorCode,
+      firebaseAuthErrorMessage,
+      firebaseAudienceError,
+    } = await tryBridgeFirebase(
       desktopUser,
       res.idToken,
       res.accessToken,
-      grantedScopes
+      grantedScopes,
+      res.clientId
     );
 
     return {
@@ -362,6 +566,10 @@ export async function requestAdditionalGoogleScopes(
       grantedScopes,
       firebaseSynced,
       firebaseSyncWarning,
+      firebaseAuthErrorCode,
+      firebaseAuthErrorMessage,
+      firebaseAudienceError,
+      desktopClientId: res.clientId,
     };
   }
 
@@ -476,6 +684,10 @@ export async function restoreDesktopAuthSilently(): Promise<{
   hasDriveAccess: boolean;
   firebaseSynced: boolean;
   firebaseSyncWarning?: string;
+  firebaseAuthErrorCode?: string;
+  firebaseAuthErrorMessage?: string;
+  firebaseAudienceError?: FirebaseAudienceErrorInfo | null;
+  desktopClientId?: string;
   secureStorageAvailable: boolean;
   offline?: boolean;
 }> {
@@ -528,31 +740,270 @@ export async function restoreDesktopAuthSilently(): Promise<{
   setGrantedScopes(grantedScopes);
 
   const desktopUser = mapElectronResultToUser(restored);
-  const { user, firebaseSynced, firebaseSyncWarning } = await tryBridgeFirebase(
+  lastDesktopAuthPayload = {
+    user: desktopUser,
+    idToken: restored.idToken,
+    accessToken: restored.accessToken,
+    grantedScopes,
+    clientId: restored.clientId,
+  };
+
+  let bridge = await tryBridgeFirebase(
     desktopUser,
     restored.idToken,
     restored.accessToken,
-    grantedScopes
+    grantedScopes,
+    restored.clientId
   );
 
+  // If cached tokens were stale on reopen and we are online, silently refresh via google_auth_refresh_session
+  if (
+    !bridge.firebaseSynced &&
+    !restored.offline &&
+    !bridge.firebaseAudienceError &&
+    api.auth.refreshSession
+  ) {
+    try {
+      const fresh = await api.auth.refreshSession();
+      if (fresh.ok && (fresh.idToken || fresh.accessToken)) {
+        lastDesktopAuthPayload = {
+          user: desktopUser,
+          idToken: fresh.idToken,
+          accessToken: fresh.accessToken,
+          grantedScopes: fresh.grantedScopes?.length ? fresh.grantedScopes : grantedScopes,
+          clientId: fresh.clientId || restored.clientId,
+        };
+        if (fresh.accessToken) setAccessToken(fresh.accessToken);
+        bridge = await tryBridgeFirebase(
+          desktopUser,
+          fresh.idToken,
+          fresh.accessToken,
+          lastDesktopAuthPayload.grantedScopes,
+          lastDesktopAuthPayload.clientId
+        );
+      }
+    } catch {
+      // Keep original bridge error
+    }
+  }
+
   const hasDriveAccess = Boolean(
-    restored.accessToken && grantedScopes.includes(DRIVE_FILE_SCOPE)
+    (lastDesktopAuthPayload?.accessToken || restored.accessToken) &&
+      grantedScopes.includes(DRIVE_FILE_SCOPE)
   );
 
   return {
     isSignedIn: true,
-    user,
-    accessToken: restored.accessToken || null,
+    user: bridge.user,
+    accessToken: lastDesktopAuthPayload?.accessToken || restored.accessToken || null,
     grantedScopes,
     hasDriveAccess,
-    firebaseSynced,
-    firebaseSyncWarning,
+    firebaseSynced: bridge.firebaseSynced,
+    firebaseSyncWarning: bridge.firebaseSyncWarning,
+    firebaseAuthErrorCode: bridge.firebaseAuthErrorCode,
+    firebaseAuthErrorMessage: bridge.firebaseAuthErrorMessage,
+    firebaseAudienceError: bridge.firebaseAudienceError,
+    desktopClientId: lastDesktopAuthPayload?.clientId || restored.clientId,
     secureStorageAvailable: status.secureStorageAvailable,
     offline: Boolean(restored.offline),
   };
 }
 
+/**
+ * Re-attempts Firebase Auth sync using the most recent in-memory Desktop Google tokens
+ * (falling back to a silent google_auth_refresh_session call if needed).
+ * Users do NOT need to sign in again after adding the Client ID to Firebase Safelist.
+ */
+export async function retryDesktopFirebaseSync(): Promise<DualAuthResult | null> {
+  if (!isDesktopRuntime()) return null;
+  const api = ensureDesktopBridge();
+
+  let payload = lastDesktopAuthPayload;
+  if ((!payload || (!payload.idToken && !payload.accessToken)) && api?.auth) {
+    const refreshed = api.auth.refreshSession
+      ? await api.auth.refreshSession()
+      : await api.auth.forceRefreshToken();
+    if (refreshed.ok && (refreshed.idToken || refreshed.accessToken)) {
+      const acc = refreshed.account;
+      const email = acc?.email || payload?.user.email || '';
+      const user: User = payload?.user || {
+        id: acc?.id || email || 'google_user',
+        name: acc?.name || (email ? email.split('@')[0] : 'Người dùng Google'),
+        email,
+        picture: acc?.picture || '',
+        accessToken: refreshed.accessToken,
+      };
+      payload = {
+        user,
+        idToken: refreshed.idToken,
+        accessToken: refreshed.accessToken,
+        grantedScopes: refreshed.grantedScopes?.length ? refreshed.grantedScopes : BASE_SCOPES,
+        clientId: refreshed.clientId,
+      };
+      lastDesktopAuthPayload = payload;
+      if (refreshed.accessToken) setAccessToken(refreshed.accessToken);
+      if (refreshed.grantedScopes?.length) setGrantedScopes(refreshed.grantedScopes);
+    }
+  }
+
+  if (!payload) return null;
+
+  let res = await tryBridgeFirebase(
+    payload.user,
+    payload.idToken,
+    payload.accessToken,
+    payload.grantedScopes,
+    payload.clientId
+  );
+
+  // If still failing with non-audience token expiry, try one fresh token exchange from Rust
+  if (!res.firebaseSynced && !res.firebaseAudienceError && api?.auth?.refreshSession) {
+    try {
+      const fresh = await api.auth.refreshSession();
+      if (fresh.ok && (fresh.idToken || fresh.accessToken)) {
+        payload = {
+          user: payload.user,
+          idToken: fresh.idToken,
+          accessToken: fresh.accessToken,
+          grantedScopes: fresh.grantedScopes?.length ? fresh.grantedScopes : payload.grantedScopes,
+          clientId: fresh.clientId || payload.clientId,
+        };
+        lastDesktopAuthPayload = payload;
+        if (fresh.accessToken) setAccessToken(fresh.accessToken);
+        res = await tryBridgeFirebase(
+          payload.user,
+          payload.idToken,
+          payload.accessToken,
+          payload.grantedScopes,
+          payload.clientId
+        );
+      }
+    } catch {
+      // Return original result
+    }
+  }
+
+  return {
+    user: res.user,
+    accessToken: payload.accessToken || null,
+    grantedScopes: getGrantedScopes().length ? getGrantedScopes() : payload.grantedScopes,
+    firebaseSynced: res.firebaseSynced,
+    firebaseSyncWarning: res.firebaseSyncWarning,
+    firebaseAuthErrorCode: res.firebaseAuthErrorCode,
+    firebaseAuthErrorMessage: res.firebaseAuthErrorMessage,
+    firebaseAudienceError: res.firebaseAudienceError,
+    desktopClientId: payload.clientId,
+  };
+}
+
+/**
+ * Silent background recovery when a Desktop Google session exists
+ * but Firebase Auth `auth.currentUser` is null (e.g. clicking "Kiểm tra lại quyền ngay").
+ */
+export async function ensureDesktopFirebaseSessionSynced(
+  desktopUser?: User
+): Promise<{
+  synced: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  audienceError?: FirebaseAudienceErrorInfo | null;
+}> {
+  if (!isDesktopRuntime()) {
+    return { synced: Boolean(auth?.currentUser?.uid && auth?.currentUser?.email) };
+  }
+  if (auth?.currentUser?.uid && auth?.currentUser?.email) {
+    const expected = (desktopUser?.email || '').trim().toLowerCase();
+    const actual = auth.currentUser.email.trim().toLowerCase();
+    if (!expected || expected === actual) {
+      return { synced: true };
+    }
+  }
+  if (silentRefreshInFlight) {
+    return silentRefreshInFlight;
+  }
+
+  silentRefreshInFlight = (async () => {
+    const api = ensureDesktopBridge();
+    if (!api?.auth) {
+      return { synced: false, errorCode: 'DESKTOP_BRIDGE_UNAVAILABLE' };
+    }
+    try {
+      const fresh = api.auth.refreshSession
+        ? await api.auth.refreshSession()
+        : await api.auth.forceRefreshToken();
+      if (!fresh.ok || (!fresh.idToken && !fresh.accessToken)) {
+        // Fall back to cached in-memory payload if available
+        if (lastDesktopAuthPayload) {
+          const retry = await tryBridgeFirebase(
+            desktopUser || lastDesktopAuthPayload.user,
+            lastDesktopAuthPayload.idToken,
+            lastDesktopAuthPayload.accessToken,
+            lastDesktopAuthPayload.grantedScopes,
+            lastDesktopAuthPayload.clientId
+          );
+          return {
+            synced: retry.firebaseSynced,
+            errorCode: retry.firebaseAuthErrorCode,
+            errorMessage: retry.firebaseAuthErrorMessage,
+            audienceError: retry.firebaseAudienceError,
+          };
+        }
+        return {
+          synced: false,
+          errorCode: 'auth/refresh-failed',
+          errorMessage: fresh.error || 'Không thể làm mới token Google từ Desktop App.',
+        };
+      }
+
+      const acc = fresh.account;
+      const email = desktopUser?.email || acc?.email || '';
+      const baseUser: User = desktopUser || {
+        id: acc?.id || email || 'google_user',
+        name: acc?.name || (email ? email.split('@')[0] : 'Người dùng Google'),
+        email,
+        picture: acc?.picture || '',
+        accessToken: fresh.accessToken,
+      };
+      const scopes = fresh.grantedScopes?.length ? fresh.grantedScopes : BASE_SCOPES;
+      lastDesktopAuthPayload = {
+        user: baseUser,
+        idToken: fresh.idToken,
+        accessToken: fresh.accessToken,
+        grantedScopes: scopes,
+        clientId: fresh.clientId,
+      };
+      if (fresh.accessToken) setAccessToken(fresh.accessToken);
+      setGrantedScopes(scopes);
+
+      const bridge = await tryBridgeFirebase(
+        baseUser,
+        fresh.idToken,
+        fresh.accessToken,
+        scopes,
+        fresh.clientId
+      );
+      return {
+        synced: bridge.firebaseSynced,
+        errorCode: bridge.firebaseAuthErrorCode,
+        errorMessage: bridge.firebaseAuthErrorMessage,
+        audienceError: bridge.firebaseAudienceError,
+      };
+    } catch (err) {
+      return {
+        synced: false,
+        errorCode: getFirebaseErrorCode(err) || 'auth/refresh-error',
+        errorMessage: err instanceof Error ? err.message : String(err || ''),
+      };
+    } finally {
+      silentRefreshInFlight = null;
+    }
+  })();
+
+  return silentRefreshInFlight;
+}
+
 export async function signOutGoogleDualMode(): Promise<void> {
+  lastDesktopAuthPayload = null;
   if (isDesktopRuntime()) {
     const api = ensureDesktopBridge();
     if (api?.auth) {

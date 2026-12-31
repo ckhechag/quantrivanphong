@@ -40,12 +40,15 @@ import {
   DualAuthError,
   FIREBASE_DESKTOP_SYNC_WARNING,
   FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
+  FirebaseAudienceErrorInfo,
   cancelPendingDesktopAuth,
+  extractFirebaseAudienceError,
   getValidGoogleAccessToken,
   isDesktopRuntime,
   reopenPendingDesktopAuth,
   requestAdditionalGoogleScopes,
   restoreDesktopAuthSilently,
+  retryDesktopFirebaseSync,
   signInWithGoogleDualMode,
   signOutGoogleDualMode,
 } from './services/authService';
@@ -56,6 +59,7 @@ import { WorkProgressKPI } from './components/WorkProgressKPI';
 import { KpiPopupNotification } from './components/KpiPopupNotification';
 import { UpdateToast } from './components/UpdateToast';
 import { GoogleAuthWaitingModal, GooglePrivacyModal } from './components/GoogleAuthModals';
+import { DesktopFirebaseSyncModal } from './components/DesktopFirebaseSyncModal';
 import { UnauthorizedDomainModal } from './components/UnauthorizedDomainModal';
 import { PwaInstallBanner, PwaInstallButton } from './components/PwaInstallPrompt';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -145,6 +149,10 @@ const GoogleLogoSvg = () => (
   </svg>
 );
 
+interface SafelistModalState extends FirebaseAudienceErrorInfo {
+  errorMessage?: string | null;
+}
+
 interface MyWorkAppProps {
   user: User;
   setUser: React.Dispatch<React.SetStateAction<User>>;
@@ -152,6 +160,8 @@ interface MyWorkAppProps {
   setIsAuthenticated: React.Dispatch<React.SetStateAction<boolean>>;
   revokedLockRecord: RevokedAccountRecord | null;
   setRevokedLockRecord: React.Dispatch<React.SetStateAction<RevokedAccountRecord | null>>;
+  safelistModalInfo: SafelistModalState | null;
+  setSafelistModalInfo: React.Dispatch<React.SetStateAction<SafelistModalState | null>>;
   deduplicateToast: (
     message: string,
     type?: 'success' | 'error' | 'info',
@@ -168,6 +178,8 @@ function MyWorkAppContent({
   setIsAuthenticated,
   revokedLockRecord,
   setRevokedLockRecord,
+  safelistModalInfo,
+  setSafelistModalInfo,
   deduplicateToast,
   toasts,
   setToasts,
@@ -181,6 +193,8 @@ function MyWorkAppContent({
   const [isSigningIn, setIsSigningIn] = useState(false);
   const isSigningInRef = useRef(false);
   const [showAuthWaiting, setShowAuthWaiting] = useState(false);
+  const [authWaitingMode, setAuthWaitingMode] = useState<'popup' | 'syncing'>('popup');
+  const [isRetryingFirebaseSync, setIsRetryingFirebaseSync] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [showOAuthSettings, setShowOAuthSettings] = useState(false);
   const [showUnauthorizedDomain, setShowUnauthorizedDomain] = useState(false);
@@ -388,6 +402,12 @@ function MyWorkAppContent({
             setFirebaseSyncWarning(restored.firebaseSyncWarning || null);
             setGrantedScopes(restored.grantedScopes);
             setHasDriveToken(restored.hasDriveAccess);
+            if (!restored.firebaseSynced && restored.firebaseAudienceError) {
+              setSafelistModalInfo({
+                ...restored.firebaseAudienceError,
+                errorMessage: restored.firebaseAuthErrorMessage || restored.firebaseSyncWarning || null,
+              });
+            }
           }
         })
         .catch(() => {});
@@ -569,19 +589,16 @@ function MyWorkAppContent({
     isSigningInRef.current = true;
     setIsSigningIn(true);
     const desktopMode = isDesktopRuntime();
-    if (desktopMode) setShowAuthWaiting(true);
+    if (desktopMode) {
+      setAuthWaitingMode('popup');
+      setShowAuthWaiting(true);
+    }
     try {
       const result = await signInWithGoogleDualMode({
-        onDesktopSessionReady: (session) => {
-          // Confirm Desktop Google login immediately on UI before Firebase sync finishes
+        onDesktopSessionReady: () => {
+          // Keep loading modal open and switch copy while Firebase Auth sync finishes (no flashing error UI)
           desktopSessionActiveRef.current = true;
-          setRevokedLockRecord(null);
-          setUser(session.user);
-          setIsAuthenticated(true);
-          setGrantedScopes(session.grantedScopes);
-          setHasDriveToken(
-            Boolean(session.accessToken && session.grantedScopes.includes(DRIVE_FILE_SCOPE))
-          );
+          setAuthWaitingMode('syncing');
         },
       });
       // Check immediately if this Gmail was permanently revoked/locked by System Admin
@@ -611,6 +628,21 @@ function MyWorkAppContent({
       setFirebaseSyncWarning(result.firebaseSyncWarning || null);
       setGrantedScopes(result.grantedScopes);
       setHasDriveToken(Boolean(result.accessToken && result.grantedScopes.includes(DRIVE_FILE_SCOPE)));
+
+      if (!result.firebaseSynced) {
+        const extracted =
+          result.firebaseAudienceError ||
+          extractFirebaseAudienceError(result.firebaseAuthErrorMessage, result.desktopClientId);
+        if (extracted) {
+          setSafelistModalInfo({
+            ...extracted,
+            errorMessage: result.firebaseAuthErrorMessage || result.firebaseSyncWarning || null,
+          });
+        }
+      } else {
+        setSafelistModalInfo(null);
+      }
+
       void logUserActivity(result.user, 'Đăng nhập Google', 'auth', result.user.email);
       notify(
         result.firebaseSynced || !desktopMode
@@ -624,10 +656,51 @@ function MyWorkAppContent({
       return null;
     } finally {
       setShowAuthWaiting(false);
+      setAuthWaitingMode('popup');
       isSigningInRef.current = false;
       setIsSigningIn(false);
     }
-  }, [handleAuthError, notify]);
+  }, [handleAuthError, notify, setRevokedLockRecord, setSafelistModalInfo, setIsAuthenticated, setUser]);
+
+  const handleRetryDesktopFirebaseSync = useCallback(async () => {
+    if (isRetryingFirebaseSync) return;
+    setIsRetryingFirebaseSync(true);
+    try {
+      const res = await retryDesktopFirebaseSync();
+      if (!res) {
+        notify('Không tìm thấy phiên token Desktop để thử lại. Vui lòng đăng nhập Google lại.', 'info');
+        return;
+      }
+      setUser(res.user);
+      setIsAuthenticated(true);
+      setFirebaseSynced(res.firebaseSynced);
+      setFirebaseSyncWarning(res.firebaseSyncWarning || null);
+      if (res.grantedScopes.length) {
+        setGrantedScopes(res.grantedScopes);
+      }
+      if (res.firebaseSynced) {
+        setSafelistModalInfo(null);
+        refreshKpiRole();
+        notify('Đã đồng bộ Firebase Auth & KPI thành công!', 'success');
+      } else {
+        const extracted =
+          res.firebaseAudienceError ||
+          extractFirebaseAudienceError(res.firebaseAuthErrorMessage, res.desktopClientId);
+        if (extracted) {
+          setSafelistModalInfo({
+            ...extracted,
+            errorMessage: res.firebaseAuthErrorMessage || res.firebaseSyncWarning || null,
+          });
+        }
+        notify(
+          'Firebase vẫn chưa chấp nhận Desktop Client ID. Hãy đảm bảo đã dán đúng Client ID và bấm Save trên Firebase Console.',
+          'error'
+        );
+      }
+    } finally {
+      setIsRetryingFirebaseSync(false);
+    }
+  }, [isRetryingFirebaseSync, notify, refreshKpiRole, setIsAuthenticated, setSafelistModalInfo, setUser]);
 
   const handleRequestScope = useCallback(
     async (scope: string): Promise<string | null> => {
@@ -1600,8 +1673,33 @@ function MyWorkAppContent({
       <AnimatePresence>
         {showAuthWaiting && (
           <GoogleAuthWaitingModal
+            title={
+              authWaitingMode === 'syncing'
+                ? 'Đang đồng bộ tài khoản vào máy chủ MY WORK...'
+                : undefined
+            }
+            message={
+              authWaitingMode === 'syncing'
+                ? 'Pop-up đăng nhập Google đã hoàn tất. Đang xác thực phiên Firebase Auth và tải quyền KPI của bạn...'
+                : undefined
+            }
+            showActions={authWaitingMode === 'popup'}
             onReopen={() => void handleReopenPendingAuth()}
             onCancel={() => void handleCancelPendingAuth()}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Desktop Firebase Safelist 1-time Guidance Modal */}
+      <AnimatePresence>
+        {safelistModalInfo && (
+          <DesktopFirebaseSyncModal
+            audienceClientId={safelistModalInfo.audienceClientId}
+            firebaseProjectNumber={safelistModalInfo.firebaseProjectNumber}
+            errorMessage={safelistModalInfo.errorMessage}
+            isRetrying={isRetryingFirebaseSync}
+            onRetry={() => void handleRetryDesktopFirebaseSync()}
+            onClose={() => setSafelistModalInfo(null)}
           />
         )}
       </AnimatePresence>
@@ -1713,6 +1811,7 @@ function MyWorkAppRoot() {
   const [user, setUser] = useState<User>(GUEST_USER);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [revokedLockRecord, setRevokedLockRecord] = useState<RevokedAccountRecord | null>(null);
+  const [safelistModalInfo, setSafelistModalInfo] = useState<SafelistModalState | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
 
@@ -1773,12 +1872,23 @@ function MyWorkAppRoot() {
     [deduplicateToast]
   );
 
+  const handleDesktopAudienceError = useCallback(
+    (info: FirebaseAudienceErrorInfo & { errorMessage?: string | null }) => {
+      setSafelistModalInfo({
+        ...info,
+        errorMessage: info.errorMessage || null,
+      });
+    },
+    []
+  );
+
   return (
     <KpiDataProvider
       user={user}
       isAuthenticated={isAuthenticated}
       onRevokedDetected={handleRevokedFromProvider}
       onRulesWarning={handleRulesWarning}
+      onDesktopAudienceError={handleDesktopAudienceError}
     >
       <MyWorkAppContent
         user={user}
@@ -1787,6 +1897,8 @@ function MyWorkAppRoot() {
         setIsAuthenticated={setIsAuthenticated}
         revokedLockRecord={revokedLockRecord}
         setRevokedLockRecord={setRevokedLockRecord}
+        safelistModalInfo={safelistModalInfo}
+        setSafelistModalInfo={setSafelistModalInfo}
         deduplicateToast={deduplicateToast}
         toasts={toasts}
         setToasts={setToasts}

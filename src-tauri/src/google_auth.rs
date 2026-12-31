@@ -7,9 +7,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
@@ -55,6 +56,7 @@ pub struct AuthResult {
     pub account: Option<AuthAccount>,
     pub user: Option<UserProfile>,
     pub offline: Option<bool>,
+    pub client_id: Option<String>,
 }
 
 impl AuthResult {
@@ -72,6 +74,7 @@ impl AuthResult {
             account: None,
             user: None,
             offline: None,
+            client_id: None,
         }
     }
 
@@ -89,6 +92,7 @@ impl AuthResult {
             account: None,
             user: None,
             offline: None,
+            client_id: None,
         }
     }
 }
@@ -103,6 +107,7 @@ pub struct RefreshResult {
     pub granted_scopes: Vec<String>,
     pub account: Option<AuthAccount>,
     pub error: Option<String>,
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,12 +405,37 @@ fn cleanup_oauth_popup_caches() {
     }
 }
 
-fn open_auth_popup_window(auth_url: &str) -> bool {
+const OAUTH_POPUP_WIDTH: i32 = 480;
+const OAUTH_POPUP_HEIGHT: i32 = 660;
+const OAUTH_DONE_TITLE_PREFIX: &str = "MYWORK_AUTH_DONE_";
+
+fn compute_popup_position(app: Option<&AppHandle>) -> (i32, i32) {
+    if let Some(handle) = app {
+        if let Some(win) = handle.get_webview_window("main") {
+            if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                let scale = win.scale_factor().unwrap_or(1.0);
+                let win_x = (pos.x as f64 / scale).round() as i32;
+                let win_y = (pos.y as f64 / scale).round() as i32;
+                let win_w = (size.width as f64 / scale).round() as i32;
+                let win_h = (size.height as f64 / scale).round() as i32;
+                let x = (win_x + (win_w - OAUTH_POPUP_WIDTH) / 2).max(20);
+                let y = (win_y + (win_h - OAUTH_POPUP_HEIGHT) / 2).max(20);
+                return (x, y);
+            }
+        }
+    }
+    (420, 120)
+}
+
+fn open_auth_popup_window(auth_url: &str, app: Option<&AppHandle>) -> Option<Child> {
     #[cfg(windows)]
     {
         let profile = oauth_popup_profile_dir();
         let profile_arg = format!("--user-data-dir={}", profile.to_string_lossy());
         let app_arg = format!("--app={auth_url}");
+        let (pos_x, pos_y) = compute_popup_position(app);
+        let size_arg = format!("--window-size={OAUTH_POPUP_WIDTH},{OAUTH_POPUP_HEIGHT}");
+        let pos_arg = format!("--window-position={pos_x},{pos_y}");
 
         let candidates = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -416,24 +446,122 @@ fn open_auth_popup_window(auth_url: &str) -> bool {
 
         for bin in candidates {
             if std::path::Path::new(bin).exists() {
-                let res = Command::new(bin)
+                if let Ok(child) = Command::new(bin)
                     .arg(&app_arg)
                     .arg(&profile_arg)
-                    .arg("--window-size=520,680")
-                    .arg("--window-position=420,120")
+                    .arg(&size_arg)
+                    .arg(&pos_arg)
                     .arg("--no-first-run")
                     .arg("--no-default-browser-check")
-                    .spawn();
-                if res.is_ok() {
-                    return true;
+                    .spawn()
+                {
+                    return Some(child);
                 }
             }
         }
     }
 
     #[cfg(not(windows))]
-    let _ = auth_url;
-    false
+    let _ = (auth_url, app);
+    None
+}
+
+#[cfg(windows)]
+fn post_wm_close_to_oauth_popups(title_marker: &str) -> usize {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, PostMessageW, WM_CLOSE,
+    };
+
+    struct SearchState<'a> {
+        marker: &'a str,
+        closed_count: usize,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut SearchState<'_>);
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if (!state.marker.is_empty() && title.contains(state.marker))
+                || title.contains(OAUTH_DONE_TITLE_PREFIX)
+            {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                state.closed_count += 1;
+            }
+        }
+        1
+    }
+
+    let mut state = SearchState {
+        marker: title_marker,
+        closed_count: 0,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_windows_proc),
+            (&mut state as *mut SearchState<'_>) as LPARAM,
+        );
+    }
+    state.closed_count
+}
+
+async fn close_oauth_popup_window(title_marker: &str, mut spawned_child: Option<Child>) {
+    #[cfg(windows)]
+    {
+        // Give Edge/Chrome a moment to render the HTML response and update its Win32 title
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut saw_window = false;
+        for _ in 0..5 {
+            let closed = post_wm_close_to_oauth_popups(title_marker);
+            if closed > 0 {
+                saw_window = true;
+            } else if saw_window {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        // Fallback ONLY for our own isolated --user-data-dir child process (NEVER taskkill msedge.exe)
+        if let Some(ref mut child) = spawned_child {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = title_marker;
+        if let Some(ref mut child) = spawned_child {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    cleanup_oauth_popup_caches();
+}
+
+async fn bring_main_window_to_front(app: Option<&AppHandle>) {
+    if let Some(handle) = app {
+        if let Some(win) = handle.get_webview_window("main") {
+            let was_on_top = win.is_always_on_top().unwrap_or(false);
+            let _ = win.unminimize();
+            let _ = win.show();
+            // Bypass Windows foreground focus lock via brief always-on-top pulse
+            if !was_on_top {
+                let _ = win.set_always_on_top(true);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = win.set_focus();
+            if !was_on_top {
+                let _ = win.set_always_on_top(false);
+            }
+        }
+    }
 }
 
 fn parse_query_params(request_line: &str) -> (String, HashMap<String, String>) {
@@ -449,17 +577,18 @@ fn parse_query_params(request_line: &str) -> (String, HashMap<String, String>) {
     (target.to_string(), map)
 }
 
-fn html_response(title: &str, body_msg: &str, is_ok: bool) -> String {
+fn html_response(doc_title: &str, heading: &str, body_msg: &str, is_ok: bool) -> String {
     let accent = if is_ok { "#059669" } else { "#C1272D" };
     let body = format!(
-        "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>{title}</title>\
+        "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>{doc_title}</title>\
         <style>body{{font-family:Segoe UI,system-ui,sans-serif;background:#F4F6F9;color:#0F172A;\
         display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}}\
         .card{{background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:32px;max-width:420px;\
         text-align:center;box-shadow:0 12px 32px rgba(15,23,42,.08);}}\
         h1{{color:{accent};font-size:20px;margin:0 0 12px;}}p{{font-size:14px;color:#475569;line-height:1.5;margin:0;}}</style>\
-        </head><body><div class=\"card\"><h1>{title}</h1><p>{body_msg}</p></div>\
-        <script>setTimeout(function(){{try{{window.close();}}catch(e){{}}}},1200);</script></body></html>"
+        </head><body><div class=\"card\"><h1>{heading}</h1><p>{body_msg}</p></div>\
+        <script>try{{window.open('','_self');window.close();}}catch(e){{}}\
+        setTimeout(function(){{try{{window.open('','_self');window.close();}}catch(e){{}}}},180);</script></body></html>"
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -526,13 +655,13 @@ impl GoogleAuthManager {
         }
     }
 
-    pub async fn reopen_pending<F>(&self, fallback_open: F) -> bool
+    pub async fn reopen_pending<F>(&self, app: Option<&AppHandle>, fallback_open: F) -> bool
     where
         F: FnOnce(&str),
     {
         let guard = self.pending.lock().await;
         if let Some(p) = guard.as_ref() {
-            if !open_auth_popup_window(&p.auth_url) {
+            if open_auth_popup_window(&p.auth_url, app).is_none() {
                 fallback_open(&p.auth_url);
             }
             return true;
@@ -542,6 +671,7 @@ impl GoogleAuthManager {
 
     pub async fn sign_in<F>(
         &self,
+        app: Option<AppHandle>,
         extra_scopes: Option<Vec<String>>,
         prompt: Option<String>,
         login_hint: Option<String>,
@@ -631,10 +761,15 @@ impl GoogleAuthManager {
             });
         }
 
-        if !open_auth_popup_window(&auth_url) {
+        let callback_nonce = generate_random_urlsafe(8);
+        let title_marker = format!("{OAUTH_DONE_TITLE_PREFIX}{callback_nonce}");
+
+        let spawned_child = open_auth_popup_window(&auth_url, app.as_ref());
+        if spawned_child.is_none() {
             fallback_open(&auth_url);
         }
 
+        let marker_for_loop = title_marker.clone();
         let callback_res = tokio::time::timeout(Duration::from_secs(AUTH_TIMEOUT_SECS), async {
             loop {
                 tokio::select! {
@@ -662,32 +797,38 @@ impl GoogleAuthManager {
 
                         if let Some(err) = params.get("error") {
                             let resp = html_response(
+                                &marker_for_loop,
                                 "Đã hủy đăng nhập",
-                                "Bạn có thể đóng cửa sổ này và quay lại MY WORK.",
+                                "Cửa sổ này sẽ tự đóng để quay lại MY WORK.",
                                 false,
                             );
                             let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.flush().await;
                             return Err(AuthResult::cancelled(format!("Google trả về lỗi: {err}")));
                         }
 
                         let recv_state = params.get("state").map(|s| s.as_str()).unwrap_or("");
                         if !constant_time_eq(recv_state, &state) {
                             let resp = html_response(
+                                &marker_for_loop,
                                 "Lỗi xác thực bảo mật",
                                 "Mã phiên (state) không khớp. Vui lòng thử đăng nhập lại.",
                                 false,
                             );
                             let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.flush().await;
                             return Err(AuthResult::err("INVALID_STATE", "Mã bảo mật OAuth state không khớp."));
                         }
 
                         if let Some(code) = params.get("code") {
                             let resp = html_response(
+                                &marker_for_loop,
                                 "Đăng nhập Google thành công!",
-                                "Bạn có thể đóng cửa sổ này. MY WORK sẽ tự động đồng bộ ngay bây giờ.",
+                                "Đang đóng cửa sổ và kéo bạn thẳng vào MY WORK...",
                                 true,
                             );
                             let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.flush().await;
                             return Ok(code.to_string());
                         }
                     }
@@ -700,7 +841,10 @@ impl GoogleAuthManager {
             let mut guard = self.pending.lock().await;
             *guard = None;
         }
-        cleanup_oauth_popup_caches();
+
+        // Immediately close the isolated OAuth popup & bring main MY WORK window to foreground
+        close_oauth_popup_window(&title_marker, spawned_child).await;
+        bring_main_window_to_front(app.as_ref()).await;
 
         let code = match callback_res {
             Ok(Ok(c)) => c,
@@ -809,6 +953,7 @@ impl GoogleAuthManager {
             account,
             user,
             offline: Some(false),
+            client_id: Some(cfg.client_id),
         }
     }
 
@@ -818,6 +963,8 @@ impl GoogleAuthManager {
         force_refresh: bool,
     ) -> RefreshResult {
         let mut tokens = load_tokens();
+        let (cfg_opt, _, _) = resolve_oauth_config();
+        let active_client_id = cfg_opt.as_ref().map(|c| c.client_id.clone());
         let has_scope = required_scope
             .as_ref()
             .map(|req| tokens.granted_scopes.iter().any(|s| s == req))
@@ -826,6 +973,7 @@ impl GoogleAuthManager {
         if !force_refresh
             && has_scope
             && tokens.access_token.is_some()
+            && tokens.id_token.is_some()
             && tokens.expires_at.map(|e| e > now_ms() + 30_000).unwrap_or(false)
         {
             return RefreshResult {
@@ -836,6 +984,7 @@ impl GoogleAuthManager {
                 granted_scopes: tokens.granted_scopes,
                 account: tokens.account,
                 error: None,
+                client_id: active_client_id,
             };
         }
 
@@ -850,11 +999,11 @@ impl GoogleAuthManager {
                     granted_scopes: tokens.granted_scopes,
                     account: tokens.account,
                     error: Some("Chưa có refresh token để làm mới phiên đăng nhập.".to_string()),
+                    client_id: active_client_id,
                 }
             }
         };
 
-        let (cfg_opt, _, _) = resolve_oauth_config();
         let cfg = match cfg_opt {
             Some(c) => c,
             None => {
@@ -866,6 +1015,7 @@ impl GoogleAuthManager {
                     granted_scopes: tokens.granted_scopes,
                     account: tokens.account,
                     error: Some("Thiếu cấu hình OAuth Client.".to_string()),
+                    client_id: None,
                 }
             }
         };
@@ -875,6 +1025,7 @@ impl GoogleAuthManager {
             .build()
             .unwrap_or_default();
 
+        let client_id_for_res = cfg.client_id.clone();
         let mut form: Vec<(&str, String)> = vec![
             ("client_id", cfg.client_id),
             ("refresh_token", refresh_token),
@@ -900,6 +1051,7 @@ impl GoogleAuthManager {
                     granted_scopes: tokens.granted_scopes,
                     account: tokens.account,
                     error: Some(format!("Không thể làm mới token: {e}")),
+                    client_id: Some(client_id_for_res),
                 }
             }
         };
@@ -920,6 +1072,7 @@ impl GoogleAuthManager {
                 granted_scopes: tokens.granted_scopes,
                 account: tokens.account,
                 error: Some(msg.to_string()),
+                client_id: Some(client_id_for_res),
             };
         }
 
@@ -964,6 +1117,7 @@ impl GoogleAuthManager {
             } else {
                 Some("Phiên hiện tại chưa được cấp quyền Google cần thiết.".to_string())
             },
+            client_id: Some(client_id_for_res),
         }
     }
 
@@ -992,6 +1146,7 @@ impl GoogleAuthManager {
                 account: refreshed.account,
                 user,
                 offline: Some(false),
+                client_id: refreshed.client_id,
             };
         }
 
@@ -1011,6 +1166,7 @@ impl GoogleAuthManager {
                     account: Some(account),
                     user: Some(user),
                     offline: Some(true),
+                    client_id: refreshed.client_id,
                 };
             }
         }

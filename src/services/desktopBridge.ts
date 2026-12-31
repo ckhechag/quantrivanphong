@@ -177,6 +177,16 @@ export function createTauriDesktopBridge(): ElectronAPI {
         invoke<ElectronRefreshResult>('auth_force_refresh_token', {
           requiredScope: requiredScope ?? null,
         }),
+      refreshSession: () =>
+        invoke<ElectronRefreshResult>('google_auth_refresh_session').catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err || '');
+          if (msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('unknown command')) {
+            return invoke<ElectronRefreshResult>('auth_force_refresh_token', {
+              requiredScope: null,
+            });
+          }
+          throw err;
+        }),
       reopenPendingAuth: () => invoke<boolean>('auth_reopen_pending_auth'),
       cancelPendingAuth: () => invoke<void>('auth_cancel_pending_auth'),
       signOut: () => invoke<void>('auth_sign_out'),
