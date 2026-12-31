@@ -33,6 +33,8 @@ export interface DualAuthResult {
   grantedScopes: string[];
   firebaseSynced: boolean;
   firebaseSyncWarning?: string;
+  firebaseAuthErrorCode?: string;
+  firebaseAuthErrorMessage?: string;
 }
 
 export interface DualAuthError {
@@ -103,16 +105,41 @@ async function tryBridgeFirebase(
   idToken?: string,
   accessToken?: string,
   grantedScopes?: string[]
-): Promise<{ user: User; firebaseSynced: boolean; firebaseSyncWarning?: string }> {
-  if (!isFirebaseEnabled || !isFirebaseAuthConfigValid() || (!idToken && !accessToken)) {
+): Promise<{
+  user: User;
+  firebaseSynced: boolean;
+  firebaseSyncWarning?: string;
+  firebaseAuthErrorCode?: string;
+  firebaseAuthErrorMessage?: string;
+}> {
+  if (!isFirebaseEnabled || !isFirebaseAuthConfigValid()) {
+    const msg = 'Cấu hình Firebase Auth chưa hợp lệ hoặc chưa được bật.';
+    console.error('[Firebase Auth Bridge]', { code: 'auth/config-invalid', message: msg });
     return {
       user: baseUser,
       firebaseSynced: false,
-      firebaseSyncWarning: FIREBASE_DESKTOP_SYNC_WARNING,
+      firebaseSyncWarning: msg,
+      firebaseAuthErrorCode: 'auth/config-invalid',
+      firebaseAuthErrorMessage: msg,
+    };
+  }
+  if (!idToken && !accessToken) {
+    const msg = 'Thiếu id_token và access_token từ Google OAuth để đồng bộ Firebase Auth.';
+    console.error('[Firebase Auth Bridge]', { code: 'auth/missing-token', message: msg });
+    return {
+      user: baseUser,
+      firebaseSynced: false,
+      firebaseSyncWarning: msg,
+      firebaseAuthErrorCode: 'auth/missing-token',
+      firebaseAuthErrorMessage: msg,
     };
   }
   try {
     const bridged = await signInWithGoogleCredential(idToken, accessToken, grantedScopes);
+    console.info('[Firebase Auth Bridge] Đồng bộ Firebase Auth thành công:', {
+      uid: bridged.user.id,
+      email: bridged.user.email,
+    });
     return {
       user: {
         ...bridged.user,
@@ -123,11 +150,20 @@ async function tryBridgeFirebase(
       },
       firebaseSynced: true,
     };
-  } catch {
+  } catch (err) {
+    const code = getFirebaseErrorCode(err) || 'auth/bridge-failed';
+    const rawMsg = err instanceof Error ? err.message : String(err || 'Lỗi đồng bộ Firebase Auth');
+    const warning =
+      code === 'auth/configuration-not-found'
+        ? `${FIREBASE_DESKTOP_SYNC_WARNING} (${code})`
+        : `Không thể đồng bộ phiên Google sang Firebase Auth (${code}): ${rawMsg}`;
+    console.error('[Firebase Auth Bridge] Thất bại:', { code, message: rawMsg });
     return {
       user: baseUser,
       firebaseSynced: false,
-      firebaseSyncWarning: FIREBASE_DESKTOP_SYNC_WARNING,
+      firebaseSyncWarning: warning,
+      firebaseAuthErrorCode: code,
+      firebaseAuthErrorMessage: rawMsg,
     };
   }
 }
@@ -234,12 +270,13 @@ export async function signInWithGoogleDualMode(options?: {
       grantedScopes,
     });
 
-    const { user, firebaseSynced, firebaseSyncWarning } = await tryBridgeFirebase(
-      desktopUser,
-      res.idToken,
-      res.accessToken,
-      grantedScopes
-    );
+    const {
+      user,
+      firebaseSynced,
+      firebaseSyncWarning,
+      firebaseAuthErrorCode,
+      firebaseAuthErrorMessage,
+    } = await tryBridgeFirebase(desktopUser, res.idToken, res.accessToken, grantedScopes);
 
     return {
       user,
@@ -247,6 +284,8 @@ export async function signInWithGoogleDualMode(options?: {
       grantedScopes: getGrantedScopes().length ? getGrantedScopes() : grantedScopes,
       firebaseSynced,
       firebaseSyncWarning,
+      firebaseAuthErrorCode,
+      firebaseAuthErrorMessage,
     };
   }
 

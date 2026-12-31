@@ -7,7 +7,10 @@ service cloud.firestore {
     }
 
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email != null;
+      return request.auth != null
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0;
     }
 
     function isVerified() {
@@ -46,21 +49,39 @@ service cloud.firestore {
     // 3-Tier Role Hierarchy: System Admin (software owner) -> Admin (Principal) -> User
     function isSystemAdmin() {
       return isSignedIn() && (
-        userEmail() == 'ckhechag@gmail.com' ||
-        exists(/databases/$(database)/documents/system_admins/$(userEmail()))
+        userEmail() == 'ckhechag@gmail.com'
+        || exists(/databases/$(database)/documents/system_admins/$(userEmail()))
       );
     }
 
     function isNotRevoked() {
-      return isSystemAdmin() || (
-        isSignedIn() && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+      return isSignedIn() && (
+        userEmail() == 'ckhechag@gmail.com'
+        || !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+      );
+    }
+
+    function isPrincipal() {
+      return isSignedIn() && (
+        userEmail() == 'ckhechag@gmail.com'
+        || (
+          !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+          && (
+            userEmail() == 'giaitri849@gmail.com'
+            || exists(/databases/$(database)/documents/system_admins/$(userEmail()))
+            || (
+              exists(/databases/$(database)/documents/kpi_principals/$(userEmail()))
+              && get(/databases/$(database)/documents/kpi_principals/$(userEmail())).data.active == true
+            )
+          )
+        )
       );
     }
 
     function isKpiAdmin() {
-      return isSystemAdmin() || (
+      return isPrincipal() || (
         isSignedIn()
-        && isNotRevoked()
+        && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
         && exists(/databases/$(database)/documents/kpi_accounts/$(userEmail()))
         && get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data.role == 'admin'
         && isActiveAccountData(get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data)
@@ -295,6 +316,10 @@ service cloud.firestore {
         isSystemAdmin()
         || emailId == userEmail()
         || (
+          exists(/databases/$(database)/documents/kpi_staff/$(userEmail()))
+          && get(/databases/$(database)/documents/kpi_staff/$(userEmail())).data.principalEmail == emailId
+        )
+        || (
           exists(/databases/$(database)/documents/kpi_accounts/$(userEmail()))
           && get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data.tenantAdminEmail == emailId
         )
@@ -387,6 +412,96 @@ service cloud.firestore {
       );
     }
 
+    // ==================== UNIFIED FLAT KPI COLLECTIONS (SINGLE SOURCE OF TRUTH) ====================
+
+    // Tier 2: Principals / Hiệu trưởng
+    match /kpi_principals/{emailId} {
+      allow get: if isSignedIn() && isValidEmailId(emailId) && (
+        emailId == userEmail()
+        || isPrincipal()
+      );
+      allow list: if isPrincipal();
+      allow create: if isSignedIn() && isValidEmailId(emailId) && (
+        isSystemAdmin()
+        || (
+          emailId == userEmail()
+          && userEmail() == 'giaitri849@gmail.com'
+          && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+          && incoming().email == userEmail()
+          && incoming().active == true
+        )
+      );
+      allow update: if isSignedIn() && isValidEmailId(emailId) && (
+        isSystemAdmin()
+        || (
+          emailId == userEmail()
+          && userEmail() == 'giaitri849@gmail.com'
+          && !exists(/databases/$(database)/documents/revoked_admins/$(userEmail()))
+          && existing().email == userEmail()
+          && incoming().email == userEmail()
+          && incoming().active == true
+        )
+      );
+      allow delete: if isSystemAdmin() && isValidEmailId(emailId);
+    }
+
+    // Tier 3: Staff / Cán bộ & Giáo viên (Document ID = normalized lowercase email)
+    match /kpi_staff/{emailId} {
+      allow get: if isSignedIn() && isValidEmailId(emailId) && (
+        emailId == userEmail()
+        || isPrincipal()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.email == userEmail()
+        || isPrincipal()
+      );
+      allow create: if isPrincipal()
+        && isValidEmailId(emailId)
+        && incoming().email == emailId;
+      allow update: if isSignedIn() && isValidEmailId(emailId) && (
+        isPrincipal()
+        || (
+          emailId == userEmail()
+          && isNotRevoked()
+          && incoming().email == existing().email
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'uid', 'userUid', 'lastLoginAt', 'activatedAt', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isPrincipal() && isValidEmailId(emailId);
+    }
+
+    // KPI Tasks / Công việc giao & báo cáo tiến độ
+    match /kpi_tasks/{taskId} {
+      allow get: if isSignedIn() && isValidId(taskId) && (
+        (resource != null && existing().assigneeEmail == userEmail())
+        || isPrincipal()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.assigneeEmail == userEmail()
+        || isPrincipal()
+      );
+      allow create: if isPrincipal()
+        && isValidId(taskId)
+        && incoming().id == taskId
+        && isValidEmailId(incoming().assigneeEmail);
+      allow update: if isSignedIn() && isValidId(taskId) && (
+        isPrincipal()
+        || (
+          isNotRevoked()
+          && existing().assigneeEmail == userEmail()
+          && incoming().assigneeEmail == existing().assigneeEmail
+          && incoming().assignerEmail == existing().assignerEmail
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'acceptedAt', 'latestReport', 'reports', 'history', 'updatedAt'
+          ])
+        )
+      );
+      allow delete: if isPrincipal() && isValidId(taskId);
+    }
+
+    // ==================== LEGACY KPI COLLECTIONS (BACKWARD COMPATIBILITY) ====================
     // KPI School Management collections (Tenant-isolated by tenantAdminEmail)
     match /kpi_accounts/{emailId} {
       // Single-doc get: owner, self (even when doc doesn't exist yet), or same-tenant Admin (plus existence check when doc doesn't exist)
@@ -529,7 +644,12 @@ service cloud.firestore {
         && incoming().senderEmail == userEmail()
         && (
           isSystemAdmin()
+          || isPrincipal()
           || isKpiAdmin()
+          || (
+            exists(/databases/$(database)/documents/kpi_tasks/$(incoming().assignmentId))
+            && get(/databases/$(database)/documents/kpi_tasks/$(incoming().assignmentId)).data.assigneeEmail == userEmail()
+          )
           || (
             exists(/databases/$(database)/documents/kpi_assignments/$(incoming().assignmentId))
             && get(/databases/$(database)/documents/kpi_assignments/$(incoming().assignmentId)).data.assigneeEmail == userEmail()

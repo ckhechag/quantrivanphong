@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
-import { FIRESTORE_RULES_CONSOLE_URL, FIRESTORE_RULES_TEXT } from '../../constants/firestoreRules';
+import { FIRESTORE_RULES_TEXT, getFirestoreRulesConsoleUrl } from '../../constants/firestoreRules';
+import { getFirebaseDatabaseId, getFirebaseProjectId } from '../../services/firebaseService';
 import { openSafeExternalLink } from '../../services/kpiService';
 
 interface FirestoreRulesActionsProps {
@@ -13,13 +14,16 @@ export const FirestoreRulesActions: React.FC<FirestoreRulesActionsProps> = ({
   compact = false,
 }) => {
   const [copied, setCopied] = useState(false);
+  const projectId = getFirebaseProjectId();
+  const databaseId = getFirebaseDatabaseId();
+  const consoleUrl = getFirestoreRulesConsoleUrl(projectId, databaseId);
 
   const handleCopyRules = async () => {
     try {
       await navigator.clipboard.writeText(FIRESTORE_RULES_TEXT);
       setCopied(true);
       onNotify?.(
-        'Đã sao chép toàn bộ Firestore Rules chuẩn! Hãy dán vào Firebase Console rồi nhấn Publish.',
+        `Đã sao chép Firestore Rules chuẩn! Hãy dán vào dự án ${projectId} (${databaseId}) rồi nhấn Publish.`,
         'success'
       );
       window.setTimeout(() => setCopied(false), 2600);
@@ -50,11 +54,13 @@ export const FirestoreRulesActions: React.FC<FirestoreRulesActionsProps> = ({
       </button>
       <button
         type="button"
-        onClick={() => openSafeExternalLink(FIRESTORE_RULES_CONSOLE_URL)}
+        onClick={() => openSafeExternalLink(consoleUrl)}
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap"
       >
         <ExternalLink className="w-3.5 h-3.5" />
-        <span>Mở trang Firestore Rules ↗</span>
+        <span>
+          Mở Rules ({projectId || 'Firebase'} · {databaseId}) ↗
+        </span>
       </button>
     </div>
   );

@@ -163,6 +163,26 @@ export function getFirebaseProjectId(): string {
   return resolvedFirebaseConfig.projectId.trim();
 }
 
+export function getFirebaseDatabaseId(): string {
+  return (dbId || '(default)').trim();
+}
+
+export function getFirebaseAuthStatus(): {
+  isSignedIn: boolean;
+  uid: string | null;
+  email: string | null;
+  projectId: string;
+  databaseId: string;
+} {
+  return {
+    isSignedIn: Boolean(auth?.currentUser?.uid),
+    uid: auth?.currentUser?.uid || null,
+    email: auth?.currentUser?.email || null,
+    projectId: getFirebaseProjectId(),
+    databaseId: getFirebaseDatabaseId(),
+  };
+}
+
 // Zero-warning least-privilege scopes:
 // - Base Sign-In: strictly openid, email, profile (NO Drive/Calendar scopes)
 // - On-demand File Upload: strictly non-sensitive drive.file ONLY
@@ -311,10 +331,35 @@ export function mapFirebaseUser(fbUser: FirebaseUser, accessToken?: string | nul
   };
 }
 
+let authReadyResolved = false;
+const authReadyWaiters = new Set<() => void>();
+
+export function isAuthReady(): boolean {
+  return authReadyResolved;
+}
+
+export function waitForAuthReady(timeoutMs = 5000): Promise<void> {
+  if (authReadyResolved) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      authReadyWaiters.delete(done);
+      resolve();
+    };
+    const timer = window.setTimeout(done, timeoutMs);
+    authReadyWaiters.add(done);
+  });
+}
+
 export function subscribeToAuth(
   onAuthChange: (user: User | null, hasDriveToken: boolean) => void
 ): () => void {
   return onAuthStateChanged(auth, (fbUser) => {
+    if (!authReadyResolved) {
+      authReadyResolved = true;
+      authReadyWaiters.forEach((fn) => fn());
+      authReadyWaiters.clear();
+    }
     if (fbUser) {
       onAuthChange(mapFirebaseUser(fbUser, cachedAccessToken), Boolean(cachedAccessToken));
     } else {

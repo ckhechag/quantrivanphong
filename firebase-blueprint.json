@@ -543,6 +543,57 @@
         }
       },
       "required": ["id", "email", "role", "updatedAt"]
+    },
+    "KpiPrincipal": {
+      "title": "KpiPrincipal",
+      "description": "Danh sách Hiệu trưởng (Admin trường) được cấp quyền trên collection phẳng kpi_principals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 200 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["email", "name", "active", "updatedAt"]
+    },
+    "KpiStaff": {
+      "title": "KpiStaff",
+      "description": "Danh sách Cán bộ/Giáo viên trên collection phẳng kpi_staff (Document ID = email viết thường).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 254, "pattern": "^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["staff"], "maxLength": 16 },
+        "principalEmail": { "type": "string", "maxLength": 254 },
+        "active": { "type": "boolean" },
+        "uid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["email", "name", "role", "active", "updatedAt"]
+    },
+    "KpiTask": {
+      "title": "KpiTask",
+      "description": "Công việc KPI được giao trên collection phẳng kpi_tasks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "assigneeEmail": { "type": "string", "maxLength": 254 },
+        "assignerEmail": { "type": "string", "maxLength": 254 },
+        "title": { "type": "string", "maxLength": 512 },
+        "description": { "type": "string", "maxLength": 8000 },
+        "status": { "type": "string", "enum": ["assigned", "accepted", "submitted", "rejected", "approved"], "maxLength": 32 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"], "maxLength": 16 },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "attachments": { "type": "array" },
+        "reports": { "type": "array" },
+        "kpiScore": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "assigneeEmail", "assignerEmail", "title", "status", "priority", "dueDate", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -562,13 +613,25 @@
       "schema": { "$ref": "#/entities/SystemAdmin" },
       "description": "Danh sách Chủ sở hữu / Admin hệ thống có toàn quyền quản trị."
     },
+    "/kpi_principals/{emailId}": {
+      "schema": { "$ref": "#/entities/KpiPrincipal" },
+      "description": "Collection phẳng lưu Hiệu trưởng (Admin trường)."
+    },
+    "/kpi_staff/{emailId}": {
+      "schema": { "$ref": "#/entities/KpiStaff" },
+      "description": "Collection phẳng lưu Cán bộ/Giáo viên (Document ID = email chuẩn hóa)."
+    },
+    "/kpi_tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/KpiTask" },
+      "description": "Collection phẳng lưu công việc KPI và báo cáo tiến độ."
+    },
     "/kpi_accounts/{emailId}": {
       "schema": { "$ref": "#/entities/KpiAccount" },
-      "description": "Danh sách tài khoản được cấp quyền tham gia phân hệ Tiến độ công việc & KPI."
+      "description": "Collection cũ tương thích ngược cho tài khoản KPI."
     },
     "/kpi_assignments/{assignmentId}": {
       "schema": { "$ref": "#/entities/KpiAssignment" },
-      "description": "Công việc Hiệu trưởng giao, cô lập tuyệt đối theo tenantAdminEmail và assigneeEmail."
+      "description": "Collection cũ tương thích ngược cho công việc KPI."
     },
     "/kpi_notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/KpiNotification" },

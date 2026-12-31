@@ -1,4 +1,5 @@
 export const PRIMARY_SYSTEM_ADMIN_EMAIL = 'ckhechag@gmail.com';
+export const DEFAULT_PRINCIPAL_ADMIN_EMAILS = ['giaitri849@gmail.com'] as const;
 
 export function normalizeEmail(email?: string | null): string {
   return (email || '').trim().toLowerCase();
@@ -23,6 +24,21 @@ export function isSystemAdminEmail(email?: string | null): boolean {
   const normalized = normalizeEmail(email);
   if (!normalized) return false;
   return getSystemAdminEmails().includes(normalized);
+}
+
+export function getSeedPrincipalEmails(): string[] {
+  const raw = String(import.meta.env.VITE_PRINCIPAL_ADMIN_EMAILS || '');
+  const fromEnv = raw
+    .split(/[,;\s]+/)
+    .map((e: string) => normalizeEmail(e))
+    .filter((e: string) => isValidEmailFormat(e));
+  return Array.from(new Set([...DEFAULT_PRINCIPAL_ADMIN_EMAILS, ...fromEnv]));
+}
+
+export function isSeedPrincipalEmail(email?: string | null): boolean {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return false;
+  return getSeedPrincipalEmails().includes(normalized);
 }
 
 export function buildAdminInviteMessage(params: {

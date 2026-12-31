@@ -47,12 +47,14 @@ import {
   BatchAssignmentProgress,
   PRIMARY_SYSTEM_ADMIN_EMAIL,
   PRIORITY_LABELS,
+  KpiDiagnosticError,
   STATUS_LABELS,
   acceptKpiAssignment,
   createBatchAssignments,
   deleteKpiAccount,
   deleteKpiAssignment,
   isAccountActive,
+  isSeedPrincipalEmail,
   isSystemAdminEmail,
   normalizeEmail,
   openSafeExternalLink,
@@ -61,6 +63,7 @@ import {
   submitKpiProgressReport,
   updateKpiAssignmentByAdmin,
 } from '../services/kpiService';
+import { getFirebaseAuthStatus, getFirebaseProjectId } from '../services/firebaseService';
 import { CloudSyncStatus } from '../context/KpiDataContext';
 import { FirestoreRulesActions } from './kpi/FirestoreRulesActions';
 import { DRIVE_FILE_SCOPE } from '../services/authService';
@@ -101,6 +104,7 @@ interface WorkProgressKPIProps {
   cloudSyncStatus?: CloudSyncStatus;
   cloudErrorCode?: string | null;
   cloudErrorMessage?: string | null;
+  lastDiagnosticError?: KpiDiagnosticError | null;
   syncNotice?: string | null;
   onDismissSyncNotice?: () => void;
   onReportCloudError?: (err: unknown) => void;
@@ -143,6 +147,7 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   cloudSyncStatus = 'synced',
   cloudErrorCode = null,
   cloudErrorMessage = null,
+  lastDiagnosticError = null,
   syncNotice = null,
   onDismissSyncNotice,
   onReportCloudError,
@@ -160,6 +165,53 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   const isSystemAdmin = systemRole === 'system_admin';
   const isAdmin = kpiRole === 'admin' || isSystemAdmin;
   const isUser = kpiRole === 'user' && !isSystemAdmin;
+  const canSeeDiagnostics = isSystemAdmin || isAdmin || isSeedPrincipalEmail(user.email);
+
+  const detectedRoleLabel = isSystemAdmin
+    ? 'Admin hệ thống'
+    : isAdmin || isSeedPrincipalEmail(user.email)
+    ? 'Hiệu trưởng (Admin)'
+    : isUser
+    ? 'Cán bộ / Giáo viên'
+    : 'Chưa xác định';
+
+  const renderDiagnosticBar = () => {
+    if (!canSeeDiagnostics) return null;
+    const authStatus = getFirebaseAuthStatus();
+    const projectId = getFirebaseProjectId() || '(chưa cấu hình)';
+    const databaseLabel = authStatus.databaseId || '(default)';
+    const lastErrLabel = lastDiagnosticError
+      ? `${lastDiagnosticError.path} · ${lastDiagnosticError.operation} · ${lastDiagnosticError.code}`
+      : cloudErrorCode || 'Không có lỗi mới';
+    return (
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 rounded-lg border border-red-200/80 bg-white/80 p-2.5 text-[11px] font-mono text-slate-700">
+        <div className="min-w-0 truncate">
+          <span className="font-sans font-bold text-slate-500">Firebase Auth: </span>
+          {authStatus.isSignedIn ? (
+            <span className="text-emerald-700">
+              {authStatus.email || '(không email)'} · {authStatus.uid?.slice(0, 10)}…
+            </span>
+          ) : (
+            <span className="text-[#C1272D]">Chưa đăng nhập Firebase Auth</span>
+          )}
+        </div>
+        <div className="min-w-0 truncate" title={`${projectId} (${databaseLabel})`}>
+          <span className="font-sans font-bold text-slate-500">Project / DB: </span>
+          <span className="text-slate-900">
+            {projectId} ({databaseLabel})
+          </span>
+        </div>
+        <div className="min-w-0 truncate">
+          <span className="font-sans font-bold text-slate-500">Vai trò xác định: </span>
+          <span className="font-sans font-semibold text-slate-900">{detectedRoleLabel}</span>
+        </div>
+        <div className="min-w-0 truncate" title={lastErrLabel}>
+          <span className="font-sans font-bold text-slate-500">Chi tiết lỗi cuối: </span>
+          <span className="text-[#C1272D]">{lastErrLabel}</span>
+        </div>
+      </div>
+    );
+  };
 
   // Admin sub-tabs: assignments | accounts | analytics | system_admin
   // User sub-tabs: assignments | analytics
@@ -717,14 +769,35 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
               <AlertTriangle className="w-4 h-4 text-[#C1272D] shrink-0 mt-0.5" />
               <div className="space-y-1 min-w-0">
                 <p className="font-bold">
-                  Lỗi đồng bộ Firestore ({cloudErrorCode || 'error'})
+                  {canSeeDiagnostics
+                    ? `Lỗi đồng bộ Firestore (${cloudErrorCode || 'error'})`
+                    : 'Không thể kết nối máy chủ đồng bộ'}
                 </p>
                 <p className="leading-relaxed">
-                  {cloudErrorMessage || 'Không thể kiểm tra quyền từ máy chủ Firestore.'}
+                  {canSeeDiagnostics
+                    ? cloudErrorMessage || 'Không thể kiểm tra quyền từ máy chủ Firestore.'
+                    : 'Hệ thống đang tạm gián đoạn kết nối. Vui lòng bấm "Thử kết nối lại" sau ít giây hoặc báo Hiệu trưởng nếu sự cố tiếp diễn.'}
                 </p>
               </div>
             </div>
-            <FirestoreRulesActions onNotify={onNotify} />
+            {canSeeDiagnostics ? (
+              <>
+                {renderDiagnosticBar()}
+                <FirestoreRulesActions onNotify={onNotify} />
+              </>
+            ) : (
+              <div>
+                <button
+                  type="button"
+                  disabled={isCheckingRole}
+                  onClick={() => void handleCheckRoleNow()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-bold text-[#C1272D] hover:bg-red-50 disabled:opacity-60 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingRole ? 'animate-spin' : ''}`} />
+                  <span>Thử kết nối lại</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -833,8 +906,8 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
         </div>
       </div>
 
-      {/* Firestore sync error banner with 1-tap copy & open Rules buttons */}
-      {(syncNotice || cloudSyncStatus === 'error' || showRulesPanel) && (
+      {/* Firestore sync error banner — technical diagnostics & Rules buttons strictly gated to Admin/Owner */}
+      {(syncNotice || cloudSyncStatus === 'error' || (showRulesPanel && canSeeDiagnostics)) && (
         <div
           className={`rounded-xl border px-4 py-3 space-y-2.5 text-xs ${
             cloudSyncStatus === 'error'
@@ -850,9 +923,11 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
                 }`}
               />
               <span className="leading-relaxed">
-                {cloudErrorMessage ||
-                  syncNotice ||
-                  'Kiểm tra và Publish firestore.rules mới nhất lên Firebase Console để đồng bộ thời gian thực giữa Admin và User.'}
+                {canSeeDiagnostics
+                  ? cloudErrorMessage ||
+                    syncNotice ||
+                    'Kiểm tra và Publish firestore.rules mới nhất lên Firebase Console để đồng bộ thời gian thực giữa Admin và User.'
+                  : 'Hệ thống đang tạm gián đoạn đồng bộ dữ liệu. Vui lòng bấm "Thử kết nối lại" hoặc liên hệ Hiệu trưởng nếu sự cố kéo dài.'}
               </span>
             </div>
             {(onDismissSyncNotice || showRulesPanel) && (
@@ -868,7 +943,26 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
               </button>
             )}
           </div>
-          <FirestoreRulesActions onNotify={onNotify} />
+          {canSeeDiagnostics ? (
+            <>
+              {renderDiagnosticBar()}
+              <FirestoreRulesActions onNotify={onNotify} />
+            </>
+          ) : (
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  onRefreshKpiRole();
+                  void handleCheckRoleNow();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-bold text-[#C1272D] hover:bg-red-50 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingRole ? 'animate-spin' : ''}`} />
+                <span>Thử kết nối lại</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

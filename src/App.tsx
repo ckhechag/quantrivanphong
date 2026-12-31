@@ -221,6 +221,7 @@ function MyWorkAppContent({
     cloudSyncStatus,
     cloudErrorCode,
     cloudErrorMessage,
+    lastDiagnosticError,
     syncNotice: kpiSyncNotice,
     clearSyncNotice: clearKpiSyncNotice,
     reportCloudError,
@@ -1462,6 +1463,7 @@ function MyWorkAppContent({
                 cloudSyncStatus={cloudSyncStatus}
                 cloudErrorCode={cloudErrorCode}
                 cloudErrorMessage={cloudErrorMessage}
+                lastDiagnosticError={lastDiagnosticError}
                 syncNotice={kpiSyncNotice}
                 onDismissSyncNotice={clearKpiSyncNotice}
                 onReportCloudError={reportCloudError}
