@@ -389,18 +389,20 @@ service cloud.firestore {
 
     // KPI School Management collections (Tenant-isolated by tenantAdminEmail)
     match /kpi_accounts/{emailId} {
-      // Single-doc get: owner, self (even when doc doesn't exist yet), or same-tenant Admin
+      // Single-doc get: owner, self (even when doc doesn't exist yet), or same-tenant Admin (plus existence check when doc doesn't exist)
       allow get: if isVerified() && isValidEmailId(emailId) && (
         isSystemAdmin()
         || emailId == userEmail()
+        || (resource == null && isKpiAdmin())
         || (resource != null && isKpiAdmin() && (
           existing().tenantAdminEmail == userEmail()
           || existing().createdByEmail == userEmail()
         ))
       );
-      // Collection list: owner or same-tenant Admin ONLY (User role must never list kpi_accounts)
+      // Collection list: owner, same-tenant Admin, or strictly self by email field (supports legacy non-email doc IDs)
       allow list: if isVerified() && (
         isSystemAdmin()
+        || resource.data.email == userEmail()
         || (isKpiAdmin() && resource.data.tenantAdminEmail == userEmail())
         || (isKpiAdmin() && resource.data.createdByEmail == userEmail())
       );
@@ -424,7 +426,7 @@ service cloud.firestore {
         && isValidKpiAccount(incoming())
         && incoming().id == existing().id
         && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && (
           isSystemAdmin()
           || (

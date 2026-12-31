@@ -48,6 +48,7 @@ import {
   safeFormatDate,
 } from '../../utils/dateUtils';
 import { FileIcon } from '../FileIcon';
+import { FirestoreRulesActions } from './FirestoreRulesActions';
 
 const MAX_LOCAL_DATAURL_BYTES = 450 * 1024; // 450 KB raw file -> synced inline on Firestore (< 900 KB doc total)
 
@@ -1490,9 +1491,14 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {(error.includes('permission-denied') || error.includes('Firestore Rules')) && (
+                <FirestoreRulesActions compact />
+              )}
             </div>
           )}
 

@@ -218,6 +218,11 @@
         "isActive": {
           "type": "boolean"
         },
+        "status": {
+          "type": "string",
+          "enum": ["active", "inactive"],
+          "maxLength": 16
+        },
         "tenantAdminEmail": {
           "type": "string",
           "maxLength": 254
@@ -229,6 +234,9 @@
         "createdByEmail": {
           "type": "string",
           "maxLength": 254
+        },
+        "activatedAt": {
+          "type": "number"
         },
         "lastLoginAt": {
           "type": "number"

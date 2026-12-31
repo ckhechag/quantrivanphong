@@ -653,35 +653,65 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     );
   }
 
-  // ==================== UNAUTHORIZED / NOT YET PROVISIONED ====================
+  // ==================== UNAUTHORIZED / SYNC ERROR / NOT YET PROVISIONED ====================
   if (!kpiRole || (kpiAccount && !isAccountActive(kpiAccount))) {
+    const normalizedCurrentEmail = normalizeEmail(user.email);
     const isLocked = Boolean(kpiAccount && !isAccountActive(kpiAccount));
+    const hasCloudError = Boolean(cloudSyncStatus === 'error' || cloudErrorCode || cloudErrorMessage);
+    const isOfflineAuth = !hasCloudError && cloudSyncStatus === 'offline';
+
+    const title = isLocked
+      ? 'Tài khoản tạm thời bị khóa quyền KPI'
+      : hasCloudError
+      ? 'Không thể kiểm tra quyền KPI trên máy chủ Firestore'
+      : isOfflineAuth
+      ? 'Chưa kết nối xác thực đám mây Firebase Auth'
+      : 'Chưa được cấp quyền tham gia phân hệ Tiến độ công việc & KPI';
+
+    const iconBg = isLocked
+      ? 'bg-amber-50 text-amber-700'
+      : hasCloudError
+      ? 'bg-red-50 text-[#C1272D]'
+      : isOfflineAuth
+      ? 'bg-slate-100 text-slate-700'
+      : 'bg-amber-50 text-amber-700';
+
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 max-w-2xl mx-auto mt-6 space-y-5 text-center">
-        <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center mx-auto">
-          <ShieldCheck className="w-7 h-7" />
+        <div className={`w-14 h-14 rounded-2xl flex items-center justify-center mx-auto ${iconBg}`}>
+          {hasCloudError ? (
+            <AlertTriangle className="w-7 h-7" />
+          ) : isOfflineAuth ? (
+            <CloudOff className="w-7 h-7" />
+          ) : (
+            <ShieldCheck className="w-7 h-7" />
+          )}
         </div>
         <div className="space-y-2">
-          <h1 className="text-xl font-bold text-slate-900">
-            {isLocked
-              ? 'Tài khoản tạm thời bị khóa quyền KPI'
-              : 'Chưa được cấp quyền tham gia phân hệ Tiến độ công việc & KPI'}
-          </h1>
+          <h1 className="text-xl font-bold text-slate-900">{title}</h1>
           <p className="text-sm text-slate-600 leading-relaxed">
             {isLocked ? (
               <>
-                Tài khoản Google <strong className="font-mono text-slate-900">{user.email}</strong> hiện đang bị tạm khóa quyền truy cập. Vui lòng liên hệ Hiệu trưởng (Admin) để mở lại.
+                Tài khoản Google <strong className="font-mono text-slate-900">{normalizedCurrentEmail}</strong> hiện đang bị tạm khóa quyền truy cập. Vui lòng liên hệ Hiệu trưởng (Admin) để mở lại.
+              </>
+            ) : hasCloudError ? (
+              <>
+                Hệ thống gặp lỗi khi đối chiếu quyền của <strong className="font-mono text-slate-900">{normalizedCurrentEmail}</strong> với máy chủ Firestore. Đây là lỗi kết nối hoặc quy tắc bảo mật, không có nghĩa là bạn chưa được cấp quyền.
+              </>
+            ) : isOfflineAuth ? (
+              <>
+                Phiên xác thực đám mây Firebase Auth cho <strong className="font-mono text-slate-900">{normalizedCurrentEmail}</strong> chưa sẵn sàng. Vui lòng đăng xuất và đăng nhập lại bằng Google, sau đó bấm kiểm tra lại.
               </>
             ) : (
               <>
-                Tài khoản <strong className="font-mono text-slate-900">{user.email}</strong> chưa được cấp quyền tham gia phân hệ Tiến độ công việc &amp; KPI. Nếu bạn là Giáo viên/Nhân viên, vui lòng liên hệ Hiệu trưởng để thêm email của bạn. Nếu bạn là Hiệu trưởng, vui lòng liên hệ Admin hệ thống (
+                Máy chủ Firestore xác nhận tài khoản <strong className="font-mono text-slate-900">{normalizedCurrentEmail}</strong> chưa có trong danh sách cấp quyền KPI. Nếu bạn là Giáo viên/Nhân viên, vui lòng liên hệ Hiệu trưởng kiểm tra lại email đã thêm. Nếu bạn là Hiệu trưởng, vui lòng liên hệ Admin hệ thống (
                 <strong className="font-mono text-slate-900">{PRIMARY_SYSTEM_ADMIN_EMAIL}</strong>).
               </>
             )}
           </p>
         </div>
 
-        {(cloudErrorCode || cloudErrorMessage) && (
+        {hasCloudError && (
           <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 text-left space-y-2.5 text-xs text-red-900">
             <div className="flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-[#C1272D] shrink-0 mt-0.5" />
@@ -708,6 +738,17 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
             <RefreshCw className={`w-4 h-4 ${isCheckingRole ? 'animate-spin' : ''}`} />
             <span>{isCheckingRole ? 'Đang kiểm tra máy chủ...' : 'Kiểm tra lại quyền ngay'}</span>
           </button>
+          {isOfflineAuth && (
+            <button
+              type="button"
+              disabled={isSigningIn}
+              onClick={onRequestGoogleSignIn}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#C1272D] hover:bg-[#A02025] disabled:opacity-60 text-sm font-bold text-white transition-colors"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>Đăng nhập lại Google</span>
+            </button>
+          )}
         </div>
 
         <p className="text-xs text-slate-400">
