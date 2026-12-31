@@ -38,16 +38,17 @@ service cloud.firestore {
       return val is timestamp || val is int || (val is string && val.size() <= 64);
     }
 
+    function isActiveAccountData(data) {
+      return (('isActive' in data) && data.isActive == true)
+        || (!('isActive' in data) && ('status' in data) && data.status == 'active');
+    }
+
     // 3-Tier Role Hierarchy: System Admin (software owner) -> Admin (Principal) -> User
     function isSystemAdmin() {
       return isSignedIn() && (
         userEmail() == 'ckhechag@gmail.com' ||
         exists(/databases/$(database)/documents/system_admins/$(userEmail()))
       );
-    }
-
-    function isBootstrapAdmin() {
-      return isSystemAdmin();
     }
 
     function isNotRevoked() {
@@ -62,7 +63,7 @@ service cloud.firestore {
         && isNotRevoked()
         && exists(/databases/$(database)/documents/kpi_accounts/$(userEmail()))
         && get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data.role == 'admin'
-        && get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data.isActive == true
+        && isActiveAccountData(get(/databases/$(database)/documents/kpi_accounts/$(userEmail())).data)
       );
     }
 
@@ -133,8 +134,8 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'email', 'fullName', 'role', 'isActive', 'createdByEmail', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
           'id', 'email', 'fullName', 'position', 'department', 'schoolName', 'phone',
-          'role', 'isActive', 'tenantAdminEmail', 'userUid',
-          'createdByEmail', 'lastLoginAt', 'createdAt', 'updatedAt'
+          'role', 'isActive', 'status', 'tenantAdminEmail', 'userUid',
+          'createdByEmail', 'activatedAt', 'lastLoginAt', 'createdAt', 'updatedAt'
         ])
         && isValidEmailId(data.id)
         && isValidEmailId(data.email)
@@ -146,9 +147,11 @@ service cloud.firestore {
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
         && data.role is string && data.role in ['admin', 'user']
         && data.isActive is bool
+        && (!('status' in data) || (data.status is string && data.status in ['active', 'inactive']))
         && (!('tenantAdminEmail' in data) || isValidEmailId(data.tenantAdminEmail))
         && (!('userUid' in data) || (data.userUid is string && data.userUid.size() <= 128))
         && isValidEmailId(data.createdByEmail)
+        && (!('activatedAt' in data) || data.activatedAt is int)
         && (!('lastLoginAt' in data) || data.lastLoginAt is int)
         && data.createdAt is int
         && data.updatedAt is int;
@@ -307,8 +310,15 @@ service cloud.firestore {
 
     // Existing private collections (+ System Admin purge read/list/delete access)
     match /tasks/{taskId} {
-      allow get: if isSignedIn() && isValidId(taskId) && (isSystemAdmin() || existing().userId == request.auth.uid);
-      allow list: if isSignedIn() && (isSystemAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(taskId) && (
+        isSystemAdmin()
+        || (resource != null && (existing().userId == request.auth.uid || existing().userEmail == userEmail()))
+      );
+      allow list: if isSignedIn() && (
+        isSystemAdmin()
+        || resource.data.userId == request.auth.uid
+        || resource.data.userEmail == userEmail()
+      );
       allow create: if isVerified() && isNotRevoked() && isValidId(taskId) && isValidTask(incoming()) && incoming().id == taskId;
       allow update: if isVerified()
         && isNotRevoked()
@@ -322,12 +332,23 @@ service cloud.firestore {
           'startDate', 'dueDate', 'detailedNotes', 'attachments',
           'syncToCalendar', 'updatedAt'
         ]);
-      allow delete: if isVerified() && isValidId(taskId) && (isSystemAdmin() || existing().userId == request.auth.uid);
+      allow delete: if isVerified() && isValidId(taskId) && (
+        isSystemAdmin()
+        || existing().userId == request.auth.uid
+        || existing().userEmail == userEmail()
+      );
     }
 
     match /official_documents/{docId} {
-      allow get: if isSignedIn() && isValidId(docId) && (isSystemAdmin() || existing().userId == request.auth.uid);
-      allow list: if isSignedIn() && (isSystemAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(docId) && (
+        isSystemAdmin()
+        || (resource != null && (existing().userId == request.auth.uid || existing().userEmail == userEmail()))
+      );
+      allow list: if isSignedIn() && (
+        isSystemAdmin()
+        || resource.data.userId == request.auth.uid
+        || resource.data.userEmail == userEmail()
+      );
       allow create: if isVerified() && isNotRevoked() && isValidId(docId) && isValidOfficialDocument(incoming()) && incoming().id == docId;
       allow update: if isVerified()
         && isNotRevoked()
@@ -340,27 +361,44 @@ service cloud.firestore {
           'userEmail', 'documentType', 'docNumber', 'summary', 'source',
           'releaseDate', 'year', 'attachments', 'driveFolderId', 'updatedAt'
         ]);
-      allow delete: if isVerified() && isValidId(docId) && (isSystemAdmin() || existing().userId == request.auth.uid);
+      allow delete: if isVerified() && isValidId(docId) && (
+        isSystemAdmin()
+        || existing().userId == request.auth.uid
+        || existing().userEmail == userEmail()
+      );
     }
 
     match /user_activities/{activityId} {
-      allow get: if isSignedIn() && isValidId(activityId) && (isSystemAdmin() || existing().userId == request.auth.uid);
-      allow list: if isSignedIn() && (isSystemAdmin() || resource.data.userId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(activityId) && (
+        isSystemAdmin()
+        || (resource != null && (existing().userId == request.auth.uid || existing().userEmail == userEmail()))
+      );
+      allow list: if isSignedIn() && (
+        isSystemAdmin()
+        || resource.data.userId == request.auth.uid
+        || resource.data.userEmail == userEmail()
+      );
       allow create: if isVerified() && isNotRevoked() && isValidId(activityId) && isValidUserActivity(incoming()) && incoming().id == activityId;
       allow update: if false;
-      allow delete: if isVerified() && isValidId(activityId) && (isSystemAdmin() || existing().userId == request.auth.uid);
+      allow delete: if isVerified() && isValidId(activityId) && (
+        isSystemAdmin()
+        || existing().userId == request.auth.uid
+        || existing().userEmail == userEmail()
+      );
     }
 
     // KPI School Management collections (Tenant-isolated by tenantAdminEmail)
     match /kpi_accounts/{emailId} {
+      // Single-doc get: owner, self (even when doc doesn't exist yet), or same-tenant Admin
       allow get: if isVerified() && isValidEmailId(emailId) && (
         isSystemAdmin()
-        || (isNotRevoked() && emailId == userEmail())
-        || (isKpiAdmin() && (
+        || emailId == userEmail()
+        || (resource != null && isKpiAdmin() && (
           existing().tenantAdminEmail == userEmail()
           || existing().createdByEmail == userEmail()
         ))
       );
+      // Collection list: owner or same-tenant Admin ONLY (User role must never list kpi_accounts)
       allow list: if isVerified() && (
         isSystemAdmin()
         || (isKpiAdmin() && resource.data.tenantAdminEmail == userEmail())
@@ -399,9 +437,10 @@ service cloud.firestore {
           || (
             emailId == userEmail()
             && incoming().role == existing().role
-            && incoming().isActive == existing().isActive
-            && incoming().createdByEmail == existing().createdByEmail
-            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'updatedAt', 'userUid'])
+            && (!('isActive' in existing()) || incoming().isActive == existing().isActive)
+            && (!('status' in existing()) || incoming().status == existing().status)
+            && (!('createdByEmail' in existing()) || incoming().createdByEmail == existing().createdByEmail)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'activatedAt', 'updatedAt', 'userUid'])
           )
         );
       allow delete: if isVerified() && isValidEmailId(emailId) && (
@@ -417,8 +456,8 @@ service cloud.firestore {
     match /kpi_assignments/{assignmentId} {
       allow get: if isVerified() && isValidId(assignmentId) && (
         isSystemAdmin()
-        || (isNotRevoked() && existing().assigneeEmail == userEmail())
-        || (isKpiAdmin() && (
+        || (resource != null && isNotRevoked() && existing().assigneeEmail == userEmail())
+        || (resource != null && isKpiAdmin() && (
           existing().adminEmail == userEmail()
           || existing().tenantAdminEmail == userEmail()
         ))
@@ -474,7 +513,7 @@ service cloud.firestore {
     match /kpi_notifications/{notificationId} {
       allow get: if isVerified() && isValidId(notificationId) && (
         isSystemAdmin()
-        || (isNotRevoked() && existing().recipientEmail == userEmail())
+        || (resource != null && isNotRevoked() && existing().recipientEmail == userEmail())
       );
       allow list: if isVerified() && (
         isSystemAdmin()

@@ -1063,24 +1063,12 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
       await onSave(taskObj);
 
       if (syncToCalendar) {
-        setStatusMsg('Đang đồng bộ sang Google Lịch...');
-        try {
-          const calToken = await onRequestDriveAccess(false, 'https://www.googleapis.com/auth/calendar.events');
-          if (calToken) {
-            await calendarService.createEvent(calToken, taskObj);
-            onNotify('Đã đồng bộ sự kiện sang Google Lịch!', 'success');
-          } else {
-            onNotify(
-              isAuthenticated
-                ? 'Công việc đã lưu. Chưa có quyền Google Lịch để đồng bộ tự động.'
-                : 'Công việc đã lưu cục bộ. Đăng nhập Google ở góc trên để đồng bộ Google Lịch.',
-              'info'
-            );
-          }
-        } catch (calErr) {
-          console.warn('Đồng bộ Google Lịch thất bại:', calErr);
-          onNotify('Công việc đã lưu nhưng chưa đồng bộ được sang Google Lịch.', 'info');
-        }
+        setStatusMsg('Đang mở trang thêm sự kiện Google Lịch...');
+        calendarService.openInGoogleCalendar(taskObj);
+        onNotify(
+          'Đã lưu công việc và mở sẵn trang Google Lịch (không cần cấp quyền OAuth).',
+          'success'
+        );
       }
     } catch (err) {
       console.error(err);
@@ -1256,7 +1244,7 @@ const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
             />
             <CalendarIcon className="w-4 h-4 text-blue-700 shrink-0" />
             <span className="text-xs font-semibold text-blue-900">
-              Đồng bộ sự kiện này sang Google Lịch (nhắc trước 1 giờ &amp; 1 ngày)
+              Mở thêm vào Google Lịch sau khi lưu (không cần cấp quyền OAuth)
             </span>
           </label>
 
@@ -1446,18 +1434,45 @@ const ViewTaskModal: React.FC<ViewTaskModalProps> = ({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-5 custom-scrollbar text-sm">
-          <div className="grid grid-cols-2 gap-4 pb-4 border-b border-slate-100">
-            <div className="flex items-center gap-2 text-slate-700">
-              <Clock className="w-4 h-4 text-slate-400" />
-              <span>
-                Bắt đầu: <strong className="tabular-nums">{safeFormatDate(task.startDate)}</strong>
-              </span>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div className="grid grid-cols-2 gap-4">
+              <div className="flex items-center gap-2 text-slate-700">
+                <Clock className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>
+                  Bắt đầu: <strong className="tabular-nums">{safeFormatDate(task.startDate)}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-slate-700">
+                <CalendarIcon className="w-4 h-4 text-[#C1272D] shrink-0" />
+                <span>
+                  Kết thúc: <strong className="tabular-nums">{safeFormatDate(task.dueDate)}</strong>
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-2 text-slate-700">
-              <CalendarIcon className="w-4 h-4 text-[#C1272D]" />
-              <span>
-                Kết thúc: <strong className="tabular-nums">{safeFormatDate(task.dueDate)}</strong>
-              </span>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  calendarService.openInGoogleCalendar(task);
+                  onNotify('Đã mở sẵn sự kiện trên Google Lịch — nhấn Lưu để hoàn tất.', 'info');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-800 text-xs font-semibold transition-colors"
+              >
+                <CalendarIcon className="w-3.5 h-3.5 shrink-0" />
+                Thêm vào Google Lịch
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fileName = calendarService.downloadTaskIcsFile(task);
+                  onNotify(`Đã xuất tệp lịch ${fileName} (nhắc trước 1 giờ & 1 ngày).`, 'success');
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-xs font-semibold transition-colors"
+              >
+                <FileDown className="w-3.5 h-3.5 shrink-0" />
+                Xuất lịch (.ics)
+              </button>
             </div>
           </div>
 

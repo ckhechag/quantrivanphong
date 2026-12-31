@@ -157,6 +157,18 @@ export function createTauriDesktopBridge(): ElectronAPI {
         }),
       requestAdditionalScopes: (scopes) =>
         invoke<ElectronAuthResult>('auth_request_additional_scopes', { scopes }),
+      requestDriveScope: (loginHint) =>
+        invoke<ElectronAuthResult>('google_auth_request_drive_scope', {
+          loginHint: loginHint ?? null,
+        }).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err || '');
+          if (msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('unknown command')) {
+            return invoke<ElectronAuthResult>('auth_request_additional_scopes', {
+              scopes: ['https://www.googleapis.com/auth/drive.file'],
+            });
+          }
+          throw err;
+        }),
       getValidAccessToken: (requiredScope) =>
         invoke<ElectronRefreshResult>('auth_get_valid_access_token', {
           requiredScope: requiredScope ?? null,

@@ -39,6 +39,7 @@ import {
   purgeAndRevokeAdminAccount,
   toAdminManagedAccount,
 } from '../services/kpiService';
+import { FirestoreRulesActions } from './kpi/FirestoreRulesActions';
 
 interface SystemAdminPanelProps {
   systemAdminUser: User;
@@ -140,20 +141,13 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
       );
       onClose();
     } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Không thể lưu tài khoản Admin lên Firestore.';
+      setError(msg);
       if (isPermissionDeniedError(err)) {
-        onSaved(
-          `Đã lưu cục bộ tài khoản Admin ${clean}. Lưu ý: ${err instanceof Error ? err.message : 'Vui lòng Publish firestore.rules.'}`,
-          {
-            email: clean,
-            fullName: fullName.trim(),
-            schoolName: schoolName.trim(),
-            isNew: !editingAdmin,
-          }
-        );
-        onClose();
-        return;
+        // Stay open so owner sees the real error and can publish firestore.rules
+        console.warn('Firestore write blocked for admin account:', err);
       }
-      setError(err instanceof Error ? err.message : 'Không thể lưu tài khoản Admin.');
     } finally {
       setIsSaving(false);
     }
@@ -185,9 +179,14 @@ const AdminFormModal: React.FC<AdminFormModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {(error.includes('permission-denied') || error.includes('firestore.rules')) && (
+                <FirestoreRulesActions compact />
+              )}
             </div>
           )}
 

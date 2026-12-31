@@ -47,9 +47,11 @@ export interface KpiAccount {
   phone?: string;             // Số điện thoại liên hệ
   role: KpiRole;              // 'admin' (Hiệu trưởng) | 'user' (Người dùng)
   isActive: boolean;
+  status?: 'active' | 'inactive'; // Đồng bộ chuẩn trạng thái với Firestore Rules
   tenantAdminEmail?: string;  // Gmail Hiệu trưởng quản lý (cô lập dữ liệu giữa các trường)
   userUid?: string;           // Firebase Auth UID (hỗ trợ purge dữ liệu cá nhân của Admin khi xóa)
   createdByEmail: string;     // Gmail người tạo (Chủ sở hữu hoặc Hiệu trưởng)
+  activatedAt?: number;       // Thời điểm kích hoạt lần đầu khi User đăng nhập Google
   lastLoginAt?: number;       // Thời điểm đăng nhập gần nhất (đánh dấu đã kích hoạt)
   createdAt: number;
   updatedAt: number;

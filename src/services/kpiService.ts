@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   setDoc,
   updateDoc,
@@ -64,19 +65,88 @@ export {
 };
 
 export const FIRESTORE_RULES_PUBLISH_WARNING =
-  'Firestore trả về lỗi permission-denied. Vui lòng copy và Publish tệp firestore.rules mới lên Firebase Console (Rules). Tạm thời dữ liệu được lưu cục bộ để ứng dụng không gián đoạn.';
+  'Firestore từ chối ghi/đọc (permission-denied). Dữ liệu CHƯA được lưu lên đám mây. Vui lòng bấm "Sao chép Firestore Rules chuẩn", mở trang Firestore Rules trên Firebase Console rồi nhấn Publish.';
+
+export interface FormattedFirestoreError {
+  code: string;
+  message: string;
+}
+
+export function extractFirestoreErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const c = String((err as { code?: unknown }).code || '').trim();
+    if (c) return c;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (msg.includes('permission-denied') || msg.includes('Missing or insufficient permissions')) {
+    return 'permission-denied';
+  }
+  if (msg.includes('unauthenticated')) return 'unauthenticated';
+  if (msg.includes('unavailable') || msg.includes('client is offline')) return 'unavailable';
+  if (msg.includes('failed-precondition')) return 'failed-precondition';
+  return 'firestore-error';
+}
+
+export function formatFirestoreSyncError(err: unknown): FormattedFirestoreError {
+  const code = extractFirestoreErrorCode(err);
+  if (code === 'permission-denied') {
+    return { code, message: FIRESTORE_RULES_PUBLISH_WARNING };
+  }
+  if (code === 'unauthenticated') {
+    return {
+      code,
+      message:
+        'Phiên đăng nhập Firebase Auth chưa sẵn sàng (unauthenticated). Vui lòng đăng xuất và đăng nhập lại bằng Google để đồng bộ đám mây.',
+    };
+  }
+  if (code === 'unavailable') {
+    return {
+      code,
+      message:
+        'Không thể kết nối máy chủ Firestore (unavailable). Dữ liệu CHƯA được lưu lên đám mây — vui lòng kiểm tra mạng và thử lại.',
+    };
+  }
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Lỗi không xác định');
+  return {
+    code,
+    message: `Lỗi đồng bộ Firestore (${code}): ${rawMsg}`,
+  };
+}
+
+function throwFirestoreSyncError(err: unknown): never {
+  const formatted = formatFirestoreSyncError(err);
+  throw Object.assign(new Error(formatted.message), {
+    code: formatted.code,
+    cause: err,
+  });
+}
+
+function assertFirebaseAuthReady(user?: User | null): void {
+  if (!isFirebaseEnabled || !db) {
+    throw Object.assign(
+      new Error('Chưa cấu hình kết nối Firebase Firestore. Dữ liệu CHƯA được lưu lên đám mây.'),
+      { code: 'unavailable' }
+    );
+  }
+  if (!user?.email || !auth.currentUser?.email) {
+    throw Object.assign(
+      new Error(
+        'Tài khoản chưa xác thực xong với Firebase Auth (unauthenticated). Vui lòng đăng nhập lại bằng Google để đồng bộ dữ liệu.'
+      ),
+      { code: 'unauthenticated' }
+    );
+  }
+}
+
+export function isAccountActive(account?: Pick<KpiAccount, 'isActive' | 'status'> | null): boolean {
+  if (!account) return false;
+  if (account.isActive === false) return false;
+  if (account.status === 'inactive') return false;
+  return true;
+}
 
 export function isPermissionDeniedError(err: unknown): boolean {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code || '')
-      : '';
-  const msg = err instanceof Error ? err.message : String(err || '');
-  return (
-    code === 'permission-denied' ||
-    msg.includes('permission-denied') ||
-    msg.includes('Missing or insufficient permissions')
-  );
+  return extractFirestoreErrorCode(err) === 'permission-denied';
 }
 
 const DEFAULT_BOOTSTRAP_ADMINS = [PRIMARY_SYSTEM_ADMIN_EMAIL];
@@ -645,14 +715,29 @@ export function computeSchoolRanking(
   });
 }
 
+const MAX_INLINE_DATAURL_CHARS = 630_000; // ~450 KB raw file in base64 dataUrl
+const MAX_FIRESTORE_DOC_BYTES = 900_000;  // Safe margin under Firestore 1 MiB document limit
+
 function stripLargeDataUrls(attachments: KpiAttachment[]): KpiAttachment[] {
   return (attachments || []).slice(0, 20).map((att) => {
-    if (att.dataUrl && att.dataUrl.length > 45_000) {
+    if (att.dataUrl && att.dataUrl.length > MAX_INLINE_DATAURL_CHARS) {
       const { dataUrl: _removed, ...rest } = att;
       return rest;
     }
     return att;
   });
+}
+
+function ensureFirestoreDocUnderLimit(payload: unknown): void {
+  const approxBytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+  if (approxBytes >= MAX_FIRESTORE_DOC_BYTES) {
+    throw Object.assign(
+      new Error(
+        `Dung lượng bản ghi kèm tệp quá lớn (${Math.round(approxBytes / 1024)} KB / giới hạn 900 KB của Firestore). Vui lòng kết nối Google Drive (drive.file) hoặc chọn tệp nhỏ hơn 450 KB.`
+      ),
+      { code: 'invalid-argument' }
+    );
+  }
 }
 
 function sanitizeHistory(history: KpiHistoryLog[]): KpiHistoryLog[] {
@@ -751,6 +836,47 @@ export async function getKpiAccountByEmail(
   return local.find((a) => normalizeEmail(a.email) === cleanEmail) || null;
 }
 
+
+
+export async function fetchMyKpiAccountFromServer(
+  user: User
+): Promise<{
+  account: KpiAccount | null;
+  revoked: RevokedAccountRecord | null;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  const cleanEmail = normalizeEmail(user.email);
+  if (!isValidGmailAddress(cleanEmail)) {
+    return { account: null, revoked: null };
+  }
+  assertFirebaseAuthReady(user);
+  try {
+    const [revSnap, accSnap] = await Promise.all([
+      getDocFromServer(doc(db, 'revoked_admins', cleanEmail)),
+      getDocFromServer(doc(db, 'kpi_accounts', cleanEmail)),
+    ]);
+    if (revSnap.exists()) {
+      return { account: null, revoked: revSnap.data() as RevokedAccountRecord };
+    }
+    if (!accSnap.exists()) {
+      return { account: null, revoked: null };
+    }
+    const acc = accSnap.data() as KpiAccount;
+    const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
+    safeLocalSave(LOCAL_KEYS.accounts, [acc, ...local.filter((x) => normalizeEmail(x.email) !== cleanEmail)]);
+    return { account: acc, revoked: null };
+  } catch (err) {
+    const formatted = formatFirestoreSyncError(err);
+    return {
+      account: null,
+      revoked: null,
+      errorCode: formatted.code,
+      errorMessage: formatted.message,
+    };
+  }
+}
+
 export async function saveKpiAccount(
   actor: User,
   accountInput: {
@@ -770,6 +896,8 @@ export async function saveKpiAccount(
   if (!isValidGmailAddress(cleanEmail)) {
     throw new Error('Email Google không hợp lệ. Vui lòng nhập đúng định dạng (ví dụ: giaovien@gmail.com).');
   }
+  assertFirebaseAuthReady(actor);
+
   const now = Date.now();
   const actorEmail = normalizeEmail(actor.email);
   const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
@@ -780,6 +908,7 @@ export async function saveKpiAccount(
       ? cleanEmail
       : normalizeEmail(accountInput.tenantAdminEmail || prev?.tenantAdminEmail || actorEmail);
 
+  const isActive = Boolean(accountInput.isActive);
   const account: KpiAccount = {
     id: cleanEmail,
     email: cleanEmail,
@@ -789,121 +918,99 @@ export async function saveKpiAccount(
     schoolName: accountInput.schoolName?.trim().slice(0, 200) || prev?.schoolName || undefined,
     phone: accountInput.phone?.trim().slice(0, 32) || prev?.phone || undefined,
     role: accountInput.role,
-    isActive: Boolean(accountInput.isActive),
+    isActive,
+    status: isActive ? 'active' : 'inactive',
     tenantAdminEmail: resolvedTenantAdmin || undefined,
     userUid: prev?.userUid,
-    createdByEmail: prev?.createdByEmail || actorEmail,
+    createdByEmail: normalizeEmail(prev?.createdByEmail || actorEmail),
+    activatedAt: prev?.activatedAt,
     lastLoginAt: prev?.lastLoginAt,
     createdAt: prev?.createdAt || now,
     updatedAt: now,
   };
 
+  const payload = sanitizeFirestoreData(account);
+  try {
+    if (isNew) {
+      await setDoc(doc(db, 'kpi_accounts', cleanEmail), payload);
+    } else {
+      const { id: _id, email: _em, createdAt: _c, ...updateFields } = payload;
+      await setDoc(doc(db, 'kpi_accounts', cleanEmail), updateFields, { merge: true });
+    }
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
+  // Mirror to local cache ONLY after Firestore commit succeeds
   safeLocalSave(LOCAL_KEYS.accounts, [
     account,
     ...existingLocal.filter((a) => normalizeEmail(a.email) !== cleanEmail),
   ]);
   notifyLocalListeners('accounts');
-
-  if (canSyncKpiWithFirestore(actor)) {
-    const payload = sanitizeFirestoreData(account);
-    const path = `kpi_accounts/${cleanEmail}`;
-    try {
-      if (isNew) {
-        await setDoc(doc(db, 'kpi_accounts', cleanEmail), payload);
-      } else {
-        const { id: _id, email: _em, createdAt: _c, ...updateFields } = payload;
-        await updateDoc(doc(db, 'kpi_accounts', cleanEmail), updateFields);
-      }
-    } catch (err) {
-      if (isPermissionDeniedError(err)) {
-        // Keep local record saved so UI stays responsive while owner publishes firestore.rules
-        console.warn(FIRESTORE_RULES_PUBLISH_WARNING, err);
-        throw Object.assign(new Error(FIRESTORE_RULES_PUBLISH_WARNING), {
-          code: 'permission-denied',
-          savedLocally: true,
-        });
-      }
-      if (!isNew) {
-        try {
-          await setDoc(doc(db, 'kpi_accounts', cleanEmail), payload);
-          return account;
-        } catch (innerErr) {
-          if (isPermissionDeniedError(innerErr)) {
-            throw Object.assign(new Error(FIRESTORE_RULES_PUBLISH_WARNING), {
-              code: 'permission-denied',
-              savedLocally: true,
-            });
-          }
-          handleFirestoreError(innerErr, OperationType.WRITE, path);
-        }
-      }
-      handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
-    }
-  }
   return account;
 }
 
 export async function markKpiAccountActivated(user: User, account: KpiAccount): Promise<void> {
   const now = Date.now();
-  const needsUid = Boolean(user.id && user.id !== 'guest' && account.userUid !== user.id);
-  if (!needsUid && account.lastLoginAt && now - account.lastLoginAt < 1000 * 60 * 15) return;
+  const effectiveUid = auth.currentUser?.uid || (user.id && user.id !== 'guest' ? user.id : '');
+  const needsUid = Boolean(effectiveUid && account.userUid !== effectiveUid);
+  const needsActivatedAt = !account.activatedAt;
+  if (!needsActivatedAt && !needsUid && account.lastLoginAt && now - account.lastLoginAt < 1000 * 60 * 15) {
+    return;
+  }
   const cleanEmail = normalizeEmail(account.email);
-  const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  safeLocalSave(
-    LOCAL_KEYS.accounts,
-    existingLocal.map((a) =>
-      normalizeEmail(a.email) === cleanEmail
-        ? { ...a, lastLoginAt: now, updatedAt: now, ...(needsUid ? { userUid: user.id } : {}) }
-        : a
-    )
-  );
+  const patch: Record<string, unknown> = {
+    lastLoginAt: now,
+    activatedAt: account.activatedAt || now,
+    updatedAt: now,
+    ...(effectiveUid ? { userUid: effectiveUid } : {}),
+  };
+
   if (canSyncKpiWithFirestore(user)) {
     try {
-      await updateDoc(doc(db, 'kpi_accounts', cleanEmail), {
-        lastLoginAt: now,
-        updatedAt: now,
-        ...(needsUid ? { userUid: user.id } : {}),
+      await setDoc(doc(db, 'kpi_accounts', cleanEmail), sanitizeFirestoreData(patch), {
+        merge: true,
       });
-    } catch {
-      // Non-critical login timestamp update
+      const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
+      safeLocalSave(
+        LOCAL_KEYS.accounts,
+        existingLocal.map((a) =>
+          normalizeEmail(a.email) === cleanEmail
+            ? {
+                ...a,
+                lastLoginAt: now,
+                activatedAt: a.activatedAt || now,
+                updatedAt: now,
+                ...(effectiveUid ? { userUid: effectiveUid } : {}),
+              }
+            : a
+        )
+      );
+    } catch (err) {
+      console.warn('Không thể cập nhật trạng thái kích hoạt tài khoản KPI:', err);
     }
   }
 }
 
 export async function deleteKpiAccount(actor: User, email: string): Promise<void> {
   const cleanEmail = normalizeEmail(email);
+  assertFirebaseAuthReady(actor);
+  try {
+    await deleteDoc(doc(db, 'kpi_accounts', cleanEmail));
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
   const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
   safeLocalSave(
     LOCAL_KEYS.accounts,
     existingLocal.filter((a) => normalizeEmail(a.email) !== cleanEmail)
   );
   notifyLocalListeners('accounts');
-
-  if (canSyncKpiWithFirestore(actor)) {
-    try {
-      await deleteDoc(doc(db, 'kpi_accounts', cleanEmail));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `kpi_accounts/${cleanEmail}`);
-    }
-  }
 }
 
-export async function bootstrapFirstPrincipalAdmin(user: User): Promise<KpiAccount> {
-  const cleanEmail = normalizeEmail(user.email);
-  if (!isValidGmailAddress(cleanEmail)) {
-    throw new Error('Vui lòng đăng nhập bằng tài khoản Google hợp lệ.');
-  }
-  return saveKpiAccount(
-    user,
-    {
-      email: cleanEmail,
-      fullName: user.name || 'Hiệu trưởng',
-      position: 'Hiệu trưởng',
-      department: 'Ban Giám hiệu',
-      role: 'admin',
-      isActive: true,
-    },
-    true
+export async function bootstrapFirstPrincipalAdmin(_user: User): Promise<KpiAccount> {
+  throw new Error(
+    `Tính năng tự khởi tạo quyền Hiệu trưởng đã bị tắt để đảm bảo bảo mật. Vui lòng liên hệ Admin hệ thống (${PRIMARY_SYSTEM_ADMIN_EMAIL}).`
   );
 }
 
@@ -923,8 +1030,7 @@ export function subscribeKpiAccounts(
         (a) =>
           normalizeEmail(a.email) === cleanEmail ||
           normalizeEmail(a.tenantAdminEmail) === cleanEmail ||
-          normalizeEmail(a.createdByEmail) === cleanEmail ||
-          (!a.tenantAdminEmail && a.role === 'user')
+          normalizeEmail(a.createdByEmail) === cleanEmail
       );
     }
     return list.filter((a) => normalizeEmail(a.email) === cleanEmail);
@@ -951,13 +1057,11 @@ export function subscribeKpiAccounts(
         (err) => {
           console.warn('Lỗi đồng bộ danh sách tài khoản KPI:', err);
           onError?.(err);
-          const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-          onData(filterForTenant(local));
         }
       );
     }
 
-    // Non-admin strictly listens only to their own profile doc
+    // Non-admin strictly listens only to their own profile doc (never list collection)
     return onSnapshot(
       doc(db, 'kpi_accounts', cleanEmail),
       (snap) => {
@@ -970,20 +1074,12 @@ export function subscribeKpiAccounts(
       (err) => {
         console.warn('Lỗi đọc tài khoản KPI cá nhân:', err);
         onError?.(err);
-        onData([]);
       }
     );
   }
 
-  const emitLocal = () => {
-    const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-    onData(filterForTenant(local));
-  };
-  emitLocal();
-  listeners.accounts.add(emitLocal);
-  return () => {
-    listeners.accounts.delete(emitLocal);
-  };
+  onData([]);
+  return () => {};
 }
 
 // ==================== ASSIGNMENTS ====================
@@ -1043,22 +1139,24 @@ export async function createKpiAssignment(
     updatedAt: now,
   };
 
+  assertFirebaseAuthReady(adminUser);
+
+  const fsPayload = sanitizeFirestoreData({
+    ...assignment,
+    attachments: stripLargeDataUrls(assignment.attachments),
+    history: sanitizeHistory(assignment.history),
+  });
+  ensureFirestoreDocUnderLimit(fsPayload);
+
+  try {
+    await setDoc(doc(db, 'kpi_assignments', id), fsPayload);
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(LOCAL_KEYS.assignments, [assignment, ...localList]);
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(adminUser)) {
-    const fsPayload = sanitizeFirestoreData({
-      ...assignment,
-      attachments: stripLargeDataUrls(assignment.attachments),
-      history: sanitizeHistory(assignment.history),
-    });
-    try {
-      await setDoc(doc(db, 'kpi_assignments', id), fsPayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `kpi_assignments/${id}`);
-    }
-  }
 
   // Create targeted notification strictly for the assigned User
   await createKpiNotification(adminUser, {
@@ -1226,7 +1324,44 @@ export async function createBatchAssignments(
     createdNotifications.push(notif);
   }
 
-  // Save localStorage optimistically
+  assertFirebaseAuthReady(adminUser);
+
+  // Step 3: Commit in chunked Firestore writeBatches FIRST (max 400 writes per batch)
+  const writes: Array<{ ref: DocumentReference; data: unknown }> = [];
+  for (const a of createdAssignments) {
+    const docPayload = sanitizeFirestoreData({
+      ...a,
+      attachments: safeAttsFs,
+      history: sanitizeHistory(a.history),
+    });
+    ensureFirestoreDocUnderLimit(docPayload);
+    writes.push({
+      ref: doc(db, 'kpi_assignments', a.id),
+      data: docPayload,
+    });
+  }
+  for (const n of createdNotifications) {
+    writes.push({
+      ref: doc(db, 'kpi_notifications', n.id),
+      data: sanitizeFirestoreData(n),
+    });
+  }
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = writes.slice(i, i + CHUNK_SIZE);
+    for (const op of slice) {
+      batch.set(op.ref, op.data);
+    }
+    try {
+      await batch.commit();
+    } catch (err) {
+      throwFirestoreSyncError(err);
+    }
+  }
+
+  // Update local mirror cache ONLY after Firestore commit succeeds
   const localAssignments = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(LOCAL_KEYS.assignments, [...createdAssignments, ...localAssignments]);
   notifyLocalListeners('assignments');
@@ -1234,41 +1369,6 @@ export async function createBatchAssignments(
   const localNotifs = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
   safeLocalSave(LOCAL_KEYS.notifications, [...createdNotifications, ...localNotifs].slice(0, 250));
   notifyLocalListeners('notifications');
-
-  // Step 3: Commit in chunked Firestore writeBatches (max 400 writes per batch)
-  if (canSyncKpiWithFirestore(adminUser)) {
-    const writes: Array<{ ref: DocumentReference; data: unknown }> = [];
-    for (const a of createdAssignments) {
-      writes.push({
-        ref: doc(db, 'kpi_assignments', a.id),
-        data: sanitizeFirestoreData({
-          ...a,
-          attachments: safeAttsFs,
-          history: sanitizeHistory(a.history),
-        }),
-      });
-    }
-    for (const n of createdNotifications) {
-      writes.push({
-        ref: doc(db, 'kpi_notifications', n.id),
-        data: sanitizeFirestoreData(n),
-      });
-    }
-
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
-      const batch = writeBatch(db);
-      const slice = writes.slice(i, i + CHUNK_SIZE);
-      for (const op of slice) {
-        batch.set(op.ref, op.data);
-      }
-      try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `kpi_assignments/batch/${batchId || 'single'}`);
-      }
-    }
-  }
 
   onProgress?.({
     stage: 'done',
@@ -1326,52 +1426,52 @@ export async function updateKpiAssignmentByAdmin(
     updatedAt: now,
   };
 
+  assertFirebaseAuthReady(adminUser);
+
+  const fsPayload = sanitizeFirestoreData({
+    title: updated.title,
+    description: updated.description,
+    priority: updated.priority,
+    startDate: updated.startDate,
+    dueDate: updated.dueDate,
+    linkUrl: updated.linkUrl || '',
+    attachments: stripLargeDataUrls(updated.attachments),
+    history: updated.history,
+    periodMonth: updated.periodMonth,
+    periodQuarter: updated.periodQuarter,
+    periodYear: updated.periodYear,
+    updatedAt: updated.updatedAt,
+  });
+  ensureFirestoreDocUnderLimit(fsPayload);
+
+  try {
+    await updateDoc(doc(db, 'kpi_assignments', existing.id), fsPayload);
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(
     LOCAL_KEYS.assignments,
     localList.map((a) => (a.id === existing.id ? updated : a))
   );
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(adminUser)) {
-    const fsPayload = sanitizeFirestoreData({
-      title: updated.title,
-      description: updated.description,
-      priority: updated.priority,
-      startDate: updated.startDate,
-      dueDate: updated.dueDate,
-      linkUrl: updated.linkUrl || '',
-      attachments: stripLargeDataUrls(updated.attachments),
-      history: updated.history,
-      periodMonth: updated.periodMonth,
-      periodQuarter: updated.periodQuarter,
-      periodYear: updated.periodYear,
-      updatedAt: updated.updatedAt,
-    });
-    try {
-      await updateDoc(doc(db, 'kpi_assignments', existing.id), fsPayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `kpi_assignments/${existing.id}`);
-    }
-  }
   return updated;
 }
 
 export async function deleteKpiAssignment(adminUser: User, assignmentId: string): Promise<void> {
+  assertFirebaseAuthReady(adminUser);
+  try {
+    await deleteDoc(doc(db, 'kpi_assignments', assignmentId));
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(
     LOCAL_KEYS.assignments,
     localList.filter((a) => a.id !== assignmentId)
   );
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(adminUser)) {
-    try {
-      await deleteDoc(doc(db, 'kpi_assignments', assignmentId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `kpi_assignments/${assignmentId}`);
-    }
-  }
 }
 
 export async function acceptKpiAssignment(
@@ -1399,26 +1499,26 @@ export async function acceptKpiAssignment(
     updatedAt: now,
   };
 
+  assertFirebaseAuthReady(user);
+
+  const fsPayload = sanitizeFirestoreData({
+    status: 'accepted',
+    acceptedAt: now,
+    history: updated.history,
+    updatedAt: now,
+  });
+  try {
+    await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(
     LOCAL_KEYS.assignments,
     localList.map((a) => (a.id === assignment.id ? updated : a))
   );
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(user)) {
-    const fsPayload = sanitizeFirestoreData({
-      status: 'accepted',
-      acceptedAt: now,
-      history: updated.history,
-      updatedAt: now,
-    });
-    try {
-      await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `kpi_assignments/${assignment.id}`);
-    }
-  }
 
   await createKpiNotification(user, {
     recipientEmail: normalizeEmail(assignment.adminEmail),
@@ -1466,26 +1566,28 @@ export async function submitKpiProgressReport(
     updatedAt: now,
   };
 
+  assertFirebaseAuthReady(user);
+
+  const fsPayload = sanitizeFirestoreData({
+    status: 'submitted',
+    latestReport: cleanReport,
+    history: updated.history,
+    updatedAt: now,
+  });
+  ensureFirestoreDocUnderLimit(fsPayload);
+
+  try {
+    await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(
     LOCAL_KEYS.assignments,
     localList.map((a) => (a.id === assignment.id ? updated : a))
   );
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(user)) {
-    const fsPayload = sanitizeFirestoreData({
-      status: 'submitted',
-      latestReport: cleanReport,
-      history: updated.history,
-      updatedAt: now,
-    });
-    try {
-      await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `kpi_assignments/${assignment.id}`);
-    }
-  }
 
   await createKpiNotification(user, {
     recipientEmail: normalizeEmail(assignment.adminEmail),
@@ -1564,27 +1666,27 @@ export async function reviewKpiAssignment(
     updatedAt: now,
   };
 
+  assertFirebaseAuthReady(adminUser);
+
+  const fsPayload = sanitizeFirestoreData({
+    status: updated.status,
+    latestReview: updated.latestReview,
+    rejectionCount: updated.rejectionCount,
+    history: updated.history,
+    updatedAt: now,
+  });
+  try {
+    await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
+  } catch (err) {
+    throwFirestoreSyncError(err);
+  }
+
   const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
   safeLocalSave(
     LOCAL_KEYS.assignments,
     localList.map((a) => (a.id === assignment.id ? updated : a))
   );
   notifyLocalListeners('assignments');
-
-  if (canSyncKpiWithFirestore(adminUser)) {
-    const fsPayload = sanitizeFirestoreData({
-      status: updated.status,
-      latestReview: updated.latestReview,
-      rejectionCount: updated.rejectionCount,
-      history: updated.history,
-      updatedAt: now,
-    });
-    try {
-      await updateDoc(doc(db, 'kpi_assignments', assignment.id), fsPayload);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `kpi_assignments/${assignment.id}`);
-    }
-  }
 
   await createKpiNotification(adminUser, {
     recipientEmail: normalizeEmail(assignment.assigneeEmail),
@@ -1659,21 +1761,12 @@ export function subscribeKpiAssignments(
       (err) => {
         console.warn('Lỗi đồng bộ công việc KPI:', err);
         onError?.(err);
-        const local = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-        onData(sortAssignments(filterForRole(local)));
       }
     );
   }
 
-  const emitLocal = () => {
-    const local = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-    onData(sortAssignments(filterForRole(local)));
-  };
-  emitLocal();
-  listeners.assignments.add(emitLocal);
-  return () => {
-    listeners.assignments.delete(emitLocal);
-  };
+  onData([]);
+  return () => {};
 }
 
 // ==================== NOTIFICATIONS ====================
@@ -1810,21 +1903,12 @@ export function subscribeKpiNotifications(
       (err) => {
         console.warn('[KPI Sync Warning] notifications:', err);
         onError?.(err);
-        const local = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-        onData(sortFn(local.filter((n) => normalizeEmail(n.recipientEmail) === cleanEmail)));
       }
     );
   }
 
-  const emitLocal = () => {
-    const local = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-    onData(sortFn(local.filter((n) => normalizeEmail(n.recipientEmail) === cleanEmail)));
-  };
-  emitLocal();
-  listeners.notifications.add(emitLocal);
-  return () => {
-    listeners.notifications.delete(emitLocal);
-  };
+  onData([]);
+  return () => {};
 }
 
 // ==================== ATTACHMENT DOWNLOAD / PREVIEW ====================

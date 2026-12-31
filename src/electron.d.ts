@@ -197,6 +197,7 @@ export interface ElectronAPI {
       prompt?: 'select_account' | 'consent' | 'consent select_account';
     }) => Promise<ElectronAuthResult>;
     requestAdditionalScopes: (scopes: string[]) => Promise<ElectronAuthResult>;
+    requestDriveScope?: (loginHint?: string) => Promise<ElectronAuthResult>;
     getValidAccessToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
     forceRefreshToken: (requiredScope?: string) => Promise<ElectronRefreshResult>;
     reopenPendingAuth: () => Promise<boolean>;

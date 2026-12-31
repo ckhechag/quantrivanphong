@@ -10,6 +10,7 @@
     "generate:icon": "node scripts/generate-icon.mjs",
     "ensure:icon": "node scripts/ensure-icon.mjs",
     "verify:khmer": "tsx scripts/verify-khmer-calendar.ts",
+    "verify:oauth": "node scripts/verify-oauth-scopes.mjs",
     "typecheck": "tsc --noEmit",
     "build:web": "vite build",
     "build:vercel": "npm run ensure:icon && npm run build:web",

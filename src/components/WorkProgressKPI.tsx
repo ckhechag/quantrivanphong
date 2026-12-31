@@ -28,6 +28,9 @@ import {
   ChevronUp,
   ShieldAlert,
   Loader2,
+  RefreshCw,
+  Cloud,
+  CloudOff,
 } from 'lucide-react';
 import { User } from '../types';
 import {
@@ -46,12 +49,10 @@ import {
   PRIORITY_LABELS,
   STATUS_LABELS,
   acceptKpiAssignment,
-  bootstrapFirstPrincipalAdmin,
-  checkIfAnyKpiAccountExists,
   createBatchAssignments,
   deleteKpiAccount,
   deleteKpiAssignment,
-  isPrincipalAdminEmail,
+  isAccountActive,
   isSystemAdminEmail,
   normalizeEmail,
   openSafeExternalLink,
@@ -60,6 +61,8 @@ import {
   submitKpiProgressReport,
   updateKpiAssignmentByAdmin,
 } from '../services/kpiService';
+import { CloudSyncStatus } from '../context/KpiDataContext';
+import { FirestoreRulesActions } from './kpi/FirestoreRulesActions';
 import { DRIVE_FILE_SCOPE } from '../services/authService';
 import { getVietnamDateParts, safeFormatDate } from '../utils/dateUtils';
 import {
@@ -95,8 +98,18 @@ interface WorkProgressKPIProps {
   revokedAdmins?: RevokedAccountRecord[];
   isLoadingKpi: boolean;
   isSyncing?: boolean;
+  cloudSyncStatus?: CloudSyncStatus;
+  cloudErrorCode?: string | null;
+  cloudErrorMessage?: string | null;
   syncNotice?: string | null;
   onDismissSyncNotice?: () => void;
+  onReportCloudError?: (err: unknown) => void;
+  onCheckRoleFromServer?: () => Promise<{
+    granted: boolean;
+    role: KpiRole | null;
+    errorCode?: string;
+    errorMessage?: string;
+  }>;
   isSigningIn?: boolean;
   focusAssignmentId: string | null;
   openSystemAdminTick?: number;
@@ -127,8 +140,13 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   revokedAdmins = [],
   isLoadingKpi,
   isSyncing = false,
+  cloudSyncStatus = 'synced',
+  cloudErrorCode = null,
+  cloudErrorMessage = null,
   syncNotice = null,
   onDismissSyncNotice,
+  onReportCloudError,
+  onCheckRoleFromServer,
   isSigningIn = false,
   focusAssignmentId,
   openSystemAdminTick = 0,
@@ -169,27 +187,9 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [editingAccount, setEditingAccount] = useState<KpiAccount | null>(null);
 
-  // Bootstrap check when unauthorized
-  const [canBootstrap, setCanBootstrap] = useState(false);
-  const [isBootstrapping, setIsBootstrapping] = useState(false);
-
-  useEffect(() => {
-    if (!isAuthenticated || kpiRole) {
-      setCanBootstrap(false);
-      return;
-    }
-    let active = true;
-    if (isPrincipalAdminEmail(user.email)) {
-      setCanBootstrap(true);
-      return;
-    }
-    void checkIfAnyKpiAccountExists(user).then((exists) => {
-      if (active) setCanBootstrap(!exists);
-    });
-    return () => {
-      active = false;
-    };
-  }, [isAuthenticated, kpiRole, user]);
+  // Manual server-side permission re-check (bypasses local cache)
+  const [isCheckingRole, setIsCheckingRole] = useState(false);
+  const [showRulesPanel, setShowRulesPanel] = useState(false);
 
   // Open focused assignment triggered from global notification pop-up or Windows notification
   useEffect(() => {
@@ -258,16 +258,26 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     return { total, active, submitted, rejected, approved };
   }, [kpiAssignments]);
 
-  const handleBootstrapAdmin = async () => {
-    setIsBootstrapping(true);
+  const handleCheckRoleNow = async () => {
+    setIsCheckingRole(true);
     try {
-      await bootstrapFirstPrincipalAdmin(user);
-      onNotify('Đã thiết lập tài khoản của bạn làm Quản trị viên (Hiệu trưởng).', 'success');
-      onRefreshKpiRole();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Không thể khởi tạo quyền Hiệu trưởng.', 'error');
+      if (onCheckRoleFromServer) {
+        const res = await onCheckRoleFromServer();
+        if (res.granted) {
+          onNotify('Đã xác nhận quyền truy cập KPI từ máy chủ Firestore!', 'success');
+        } else if (res.errorMessage) {
+          onNotify(res.errorMessage, 'error');
+        } else {
+          onNotify(
+            `Tài khoản ${user.email} vẫn chưa được cấp quyền trên máy chủ Firestore.`,
+            'info'
+          );
+        }
+      } else {
+        onRefreshKpiRole();
+      }
     } finally {
-      setIsBootstrapping(false);
+      setIsCheckingRole(false);
     }
   };
 
@@ -284,52 +294,65 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     },
     onProgress?: (p: BatchAssignmentProgress) => void
   ) => {
-    if (editingAssignment) {
-      await updateKpiAssignmentByAdmin(user, editingAssignment, {
-        title: payload.title,
-        description: payload.description,
-        priority: payload.priority,
-        startDate: payload.startDate,
-        dueDate: payload.dueDate,
-        linkUrl: payload.linkUrl,
-        attachments: payload.attachments,
-      });
-      onNotify('Đã cập nhật thông tin công việc.', 'success');
-      setEditingAssignment(null);
-      return;
+    try {
+      if (editingAssignment) {
+        await updateKpiAssignmentByAdmin(user, editingAssignment, {
+          title: payload.title,
+          description: payload.description,
+          priority: payload.priority,
+          startDate: payload.startDate,
+          dueDate: payload.dueDate,
+          linkUrl: payload.linkUrl,
+          attachments: payload.attachments,
+        });
+        onNotify('Đã cập nhật thông tin công việc lên đám mây Firestore.', 'success');
+        setEditingAssignment(null);
+        return;
+      }
+
+      let driveToken: string | null = null;
+      if (
+        hasDriveToken &&
+        payload.attachments.some((a) => a.driveFileId && !a.driveFileId.startsWith('local_'))
+      ) {
+        driveToken = await onRequestDriveAccess(false, DRIVE_FILE_SCOPE);
+      }
+
+      const res = await createBatchAssignments(
+        user,
+        {
+          title: payload.title,
+          description: payload.description,
+          priority: payload.priority,
+          startDate: payload.startDate,
+          dueDate: payload.dueDate,
+          linkUrl: payload.linkUrl,
+          attachments: payload.attachments,
+          assignees: payload.assignees,
+          driveAccessToken: driveToken,
+        },
+        onProgress
+      );
+
+      const shareNote =
+        res.failedShareEmails.length > 0
+          ? ` (${res.failedShareEmails.length} email không chia sẻ được trực tiếp, đã fallback link xem)`
+          : '';
+      onNotify(
+        payload.assignees.length > 1
+          ? `Đã giao việc theo đợt lên Firestore và bắn pop-up đích danh cho ${payload.assignees.length} cán bộ/giáo viên${shareNote}.`
+          : `Đã giao công việc lên Firestore và gửi pop-up đích danh cho ${payload.assignees[0].fullName}${shareNote}.`,
+        'success'
+      );
+    } catch (err) {
+      onReportCloudError?.(err);
+      setShowRulesPanel(true);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể lưu công việc lên đám mây Firestore.',
+        'error'
+      );
+      throw err;
     }
-
-    let driveToken: string | null = null;
-    if (hasDriveToken && payload.attachments.some((a) => a.driveFileId && !a.driveFileId.startsWith('local_'))) {
-      driveToken = await onRequestDriveAccess(false, DRIVE_FILE_SCOPE);
-    }
-
-    const res = await createBatchAssignments(
-      user,
-      {
-        title: payload.title,
-        description: payload.description,
-        priority: payload.priority,
-        startDate: payload.startDate,
-        dueDate: payload.dueDate,
-        linkUrl: payload.linkUrl,
-        attachments: payload.attachments,
-        assignees: payload.assignees,
-        driveAccessToken: driveToken,
-      },
-      onProgress
-    );
-
-    const shareNote =
-      res.failedShareEmails.length > 0
-        ? ` (${res.failedShareEmails.length} email không chia sẻ được trực tiếp, đã fallback link xem)`
-        : '';
-    onNotify(
-      payload.assignees.length > 1
-        ? `Đã giao việc theo đợt và bắn pop-up đích danh cho ${payload.assignees.length} cán bộ/giáo viên${shareNote}.`
-        : `Đã giao công việc và gửi pop-up đích danh cho ${payload.assignees[0].fullName}${shareNote}.`,
-      'success'
-    );
   };
 
   const batchGroups = useMemo(() => {
@@ -376,10 +399,18 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
         `Bạn có chắc muốn xóa công việc "${assignment.title}" giao cho ${assignment.assigneeName}?`
       );
       if (!confirmed) return;
-      await deleteKpiAssignment(user, assignment.id);
-      onNotify('Đã xóa công việc.', 'info');
+      try {
+        await deleteKpiAssignment(user, assignment.id);
+        onNotify('Đã xóa công việc trên đám mây Firestore.', 'info');
+      } catch (err) {
+        onReportCloudError?.(err);
+        onNotify(
+          err instanceof Error ? err.message : 'Không thể xóa công việc trên Firestore.',
+          'error'
+        );
+      }
     },
-    [user, onNotify]
+    [user, onNotify, onReportCloudError]
   );
 
   const handleAcceptAssignment = useCallback(
@@ -388,10 +419,11 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
         await acceptKpiAssignment(user, assignment);
         onNotify(`Đã tiếp nhận công việc "${assignment.title}".`, 'success');
       } catch (err) {
+        onReportCloudError?.(err);
         onNotify(err instanceof Error ? err.message : 'Không thể tiếp nhận công việc.', 'error');
       }
     },
-    [user, onNotify]
+    [user, onNotify, onReportCloudError]
   );
 
   const handleEditAssignment = useCallback((assignment: KpiAssignment) => {
@@ -437,11 +469,20 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
       attachments: KpiAttachment[];
     }
   ) => {
-    await submitKpiProgressReport(user, assignment, {
-      ...report,
-      submittedAt: Date.now(),
-    });
-    onNotify('Đã gửi báo cáo tiến độ lên Hiệu trưởng.', 'success');
+    try {
+      await submitKpiProgressReport(user, assignment, {
+        ...report,
+        submittedAt: Date.now(),
+      });
+      onNotify('Đã gửi báo cáo tiến độ lên Hiệu trưởng.', 'success');
+    } catch (err) {
+      onReportCloudError?.(err);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể gửi báo cáo tiến độ lên Firestore.',
+        'error'
+      );
+      throw err;
+    }
   };
 
   const handleReviewDecision = async (
@@ -453,13 +494,22 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
       kpiScore?: number;
     }
   ) => {
-    await reviewKpiAssignment(user, assignment, decision);
-    onNotify(
-      decision.decision === 'approved'
-        ? `Đã chấp nhận kết quả (${decision.kpiScore} điểm KPI) và gửi thông báo tới ${assignment.assigneeName}.`
-        : `Đã từ chối và gửi lý do yêu cầu làm lại tới ${assignment.assigneeName}.`,
-      decision.decision === 'approved' ? 'success' : 'info'
-    );
+    try {
+      await reviewKpiAssignment(user, assignment, decision);
+      onNotify(
+        decision.decision === 'approved'
+          ? `Đã chấp nhận kết quả (${decision.kpiScore} điểm KPI) và gửi thông báo tới ${assignment.assigneeName}.`
+          : `Đã từ chối và gửi lý do yêu cầu làm lại tới ${assignment.assigneeName}.`,
+        decision.decision === 'approved' ? 'success' : 'info'
+      );
+    } catch (err) {
+      onReportCloudError?.(err);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể cập nhật kết quả duyệt lên Firestore.',
+        'error'
+      );
+      throw err;
+    }
   };
 
   const handleSaveAccount = async (
@@ -473,14 +523,24 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     },
     isNew: boolean
   ) => {
-    await saveKpiAccount(user, payload, isNew);
-    onNotify(
-      isNew
-        ? `Đã thêm tài khoản ${payload.fullName} (${payload.email}).`
-        : `Đã cập nhật tài khoản ${payload.fullName}.`,
-      'success'
-    );
-    setEditingAccount(null);
+    try {
+      await saveKpiAccount(user, payload, isNew);
+      onNotify(
+        isNew
+          ? `Đã lưu tài khoản ${payload.fullName} (${payload.email}) lên đám mây Firestore.`
+          : `Đã cập nhật tài khoản ${payload.fullName} trên Firestore.`,
+        'success'
+      );
+      setEditingAccount(null);
+    } catch (err) {
+      onReportCloudError?.(err);
+      setShowRulesPanel(true);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể lưu tài khoản lên Firestore.',
+        'error'
+      );
+      throw err;
+    }
   };
 
   const handleToggleAccountActive = async (acc: KpiAccount) => {
@@ -488,22 +548,33 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
       onNotify('Không thể tự khóa tài khoản đang đăng nhập.', 'error');
       return;
     }
-    await saveKpiAccount(
-      user,
-      {
-        email: acc.email,
-        fullName: acc.fullName,
-        position: acc.position,
-        department: acc.department,
-        role: acc.role,
-        isActive: !acc.isActive,
-      },
-      false
-    );
-    onNotify(
-      acc.isActive ? `Đã tạm khóa quyền truy cập của ${acc.fullName}.` : `Đã mở lại quyền cho ${acc.fullName}.`,
-      'info'
-    );
+    const nextActive = !isAccountActive(acc);
+    try {
+      await saveKpiAccount(
+        user,
+        {
+          email: acc.email,
+          fullName: acc.fullName,
+          position: acc.position,
+          department: acc.department,
+          role: acc.role,
+          isActive: nextActive,
+        },
+        false
+      );
+      onNotify(
+        nextActive
+          ? `Đã mở lại quyền cho ${acc.fullName} trên Firestore.`
+          : `Đã tạm khóa quyền truy cập của ${acc.fullName} trên Firestore.`,
+        'info'
+      );
+    } catch (err) {
+      onReportCloudError?.(err);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể cập nhật trạng thái tài khoản.',
+        'error'
+      );
+    }
   };
 
   const handleDeleteAccount = async (acc: KpiAccount) => {
@@ -513,8 +584,16 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
     }
     const ok = window.confirm(`Xóa tài khoản ${acc.fullName} (${acc.email}) khỏi hệ thống KPI?`);
     if (!ok) return;
-    await deleteKpiAccount(user, acc.email);
-    onNotify(`Đã xóa tài khoản ${acc.email}.`, 'info');
+    try {
+      await deleteKpiAccount(user, acc.email);
+      onNotify(`Đã xóa tài khoản ${acc.email} trên Firestore.`, 'info');
+    } catch (err) {
+      onReportCloudError?.(err);
+      onNotify(
+        err instanceof Error ? err.message : 'Không thể xóa tài khoản trên Firestore.',
+        'error'
+      );
+    }
   };
 
   // ==================== AUTH GATE ====================
@@ -575,7 +654,8 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
   }
 
   // ==================== UNAUTHORIZED / NOT YET PROVISIONED ====================
-  if (!kpiRole || (kpiAccount && !kpiAccount.isActive)) {
+  if (!kpiRole || (kpiAccount && !isAccountActive(kpiAccount))) {
+    const isLocked = Boolean(kpiAccount && !isAccountActive(kpiAccount));
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-10 max-w-2xl mx-auto mt-6 space-y-5 text-center">
         <div className="w-14 h-14 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center mx-auto">
@@ -583,44 +663,52 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
         </div>
         <div className="space-y-2">
           <h1 className="text-xl font-bold text-slate-900">
-            {kpiAccount && !kpiAccount.isActive
+            {isLocked
               ? 'Tài khoản tạm thời bị khóa quyền KPI'
               : 'Chưa được cấp quyền tham gia phân hệ Tiến độ công việc & KPI'}
           </h1>
           <p className="text-sm text-slate-600 leading-relaxed">
-            {kpiAccount && !kpiAccount.isActive ? (
+            {isLocked ? (
               <>
-                Tài khoản Google <strong className="text-slate-900">{user.email}</strong> hiện đang bị tạm khóa quyền truy cập. Vui lòng liên hệ Hiệu trưởng (Admin) để mở lại.
+                Tài khoản Google <strong className="font-mono text-slate-900">{user.email}</strong> hiện đang bị tạm khóa quyền truy cập. Vui lòng liên hệ Hiệu trưởng (Admin) để mở lại.
               </>
             ) : (
               <>
-                Tài khoản <strong className="font-mono text-slate-900">{user.email}</strong> chưa được cấp quyền truy cập phân hệ Tiến độ công việc. Nếu bạn là Hiệu trưởng, vui lòng liên hệ Admin hệ thống (
-                <strong className="font-mono text-slate-900">{PRIMARY_SYSTEM_ADMIN_EMAIL}</strong>) để được cấp tài khoản Admin.
+                Tài khoản <strong className="font-mono text-slate-900">{user.email}</strong> chưa được cấp quyền tham gia phân hệ Tiến độ công việc &amp; KPI. Nếu bạn là Giáo viên/Nhân viên, vui lòng liên hệ Hiệu trưởng để thêm email của bạn. Nếu bạn là Hiệu trưởng, vui lòng liên hệ Admin hệ thống (
+                <strong className="font-mono text-slate-900">{PRIMARY_SYSTEM_ADMIN_EMAIL}</strong>).
               </>
             )}
           </p>
         </div>
 
-        {canBootstrap && !kpiAccount && (
-          <div className="p-4 rounded-xl bg-red-50/70 border border-red-200 space-y-3">
-            <p className="text-xs text-red-900 leading-relaxed">
-              Hệ thống nhận diện bạn là chủ sở hữu hoặc chưa có Quản trị viên KPI nào được khởi tạo. Bạn có thể thiết lập tài khoản hiện tại làm Hiệu trưởng (Admin).
-            </p>
-            <button
-              type="button"
-              onClick={() => void handleBootstrapAdmin()}
-              disabled={isBootstrapping}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#C1272D] hover:bg-[#A02025] disabled:opacity-60 text-sm font-bold text-white transition-colors"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>
-                {isBootstrapping
-                  ? 'Đang thiết lập...'
-                  : 'Thiết lập tài khoản này làm Quản trị viên (Hiệu trưởng)'}
-              </span>
-            </button>
+        {(cloudErrorCode || cloudErrorMessage) && (
+          <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 text-left space-y-2.5 text-xs text-red-900">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-[#C1272D] shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="font-bold">
+                  Lỗi đồng bộ Firestore ({cloudErrorCode || 'error'})
+                </p>
+                <p className="leading-relaxed">
+                  {cloudErrorMessage || 'Không thể kiểm tra quyền từ máy chủ Firestore.'}
+                </p>
+              </div>
+            </div>
+            <FirestoreRulesActions onNotify={onNotify} />
           </div>
         )}
+
+        <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            disabled={isCheckingRole}
+            onClick={() => void handleCheckRoleNow()}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-sm font-bold text-white transition-colors"
+          >
+            <RefreshCw className={`w-4 h-4 ${isCheckingRole ? 'animate-spin' : ''}`} />
+            <span>{isCheckingRole ? 'Đang kiểm tra máy chủ...' : 'Kiểm tra lại quyền ngay'}</span>
+          </button>
+        </div>
 
         <p className="text-xs text-slate-400">
           Bạn vẫn có thể sử dụng bình thường 3 phân hệ: Lịch Khmer, Quản lý công việc và Quản lý văn bản.
@@ -654,10 +742,29 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
               Tiến độ công việc &amp; Đánh giá KPI
             </h1>
-            {isSyncing && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+            {cloudSyncStatus === 'error' ? (
+              <button
+                type="button"
+                onClick={() => setShowRulesPanel((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-50 border border-red-200 text-[11px] font-bold text-[#C1272D] hover:bg-red-100 transition-colors"
+              >
+                <CloudOff className="w-3.5 h-3.5" />
+                <span>Lỗi đồng bộ Firestore ({cloudErrorCode || 'error'})</span>
+              </button>
+            ) : cloudSyncStatus === 'offline' ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800">
+                <CloudOff className="w-3.5 h-3.5" />
+                <span>Chưa kết nối Firebase Auth</span>
+              </span>
+            ) : isSyncing || cloudSyncStatus === 'syncing' ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
                 <Loader2 className="w-3 h-3 animate-spin text-[#C1272D]" />
-                <span>Đang đồng bộ...</span>
+                <span>Đang đồng bộ Firestore...</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800">
+                <Cloud className="w-3.5 h-3.5" />
+                <span>Đám mây Firestore: Đang đồng bộ thời gian thực</span>
               </span>
             )}
           </div>
@@ -685,22 +792,42 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
         </div>
       </div>
 
-      {/* Non-blocking sync / permission notice */}
-      {syncNotice && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-2.5 flex items-start sm:items-center justify-between gap-3 text-xs text-amber-900">
-          <div className="flex items-start sm:items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-            <span className="leading-relaxed">{syncNotice}</span>
+      {/* Firestore sync error banner with 1-tap copy & open Rules buttons */}
+      {(syncNotice || cloudSyncStatus === 'error' || showRulesPanel) && (
+        <div
+          className={`rounded-xl border px-4 py-3 space-y-2.5 text-xs ${
+            cloudSyncStatus === 'error'
+              ? 'border-red-200 bg-red-50/90 text-red-900'
+              : 'border-amber-200 bg-amber-50/90 text-amber-900'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  cloudSyncStatus === 'error' ? 'text-[#C1272D]' : 'text-amber-600'
+                }`}
+              />
+              <span className="leading-relaxed">
+                {cloudErrorMessage ||
+                  syncNotice ||
+                  'Kiểm tra và Publish firestore.rules mới nhất lên Firebase Console để đồng bộ thời gian thực giữa Admin và User.'}
+              </span>
+            </div>
+            {(onDismissSyncNotice || showRulesPanel) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRulesPanel(false);
+                  onDismissSyncNotice?.();
+                }}
+                className="text-[11px] font-bold hover:underline shrink-0"
+              >
+                Ẩn
+              </button>
+            )}
           </div>
-          {onDismissSyncNotice && (
-            <button
-              type="button"
-              onClick={onDismissSyncNotice}
-              className="text-[11px] font-bold text-amber-800 hover:underline shrink-0"
-            >
-              Ẩn
-            </button>
-          )}
+          <FirestoreRulesActions onNotify={onNotify} />
         </div>
       )}
 
@@ -916,14 +1043,14 @@ export const WorkProgressKPI: React.FC<WorkProgressKPIProps> = ({
                     <td className="py-3 px-4 text-center">
                       <span
                         className={`font-semibold ${
-                          acc.isActive ? 'text-emerald-700' : 'text-red-700'
+                          isAccountActive(acc) ? 'text-emerald-700' : 'text-red-700'
                         }`}
                       >
-                        {acc.isActive ? 'Đang hoạt động' : 'Tạm khóa'}
+                        {isAccountActive(acc) ? 'Đang hoạt động' : 'Tạm khóa'}
                       </span>
                       <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                        {acc.lastLoginAt
-                          ? `Đã kích hoạt (${new Date(acc.lastLoginAt).toLocaleDateString('vi-VN')})`
+                        {acc.activatedAt || acc.lastLoginAt
+                          ? `Đã kích hoạt (${new Date(acc.activatedAt || acc.lastLoginAt!).toLocaleDateString('vi-VN')})`
                           : 'Chưa đăng nhập'}
                       </p>
                     </td>

@@ -46,6 +46,9 @@ jobs:
       - name: Verify Khmer Chankitek calendar
         run: npm run verify:khmer
 
+      - name: Verify Zero Sensitive OAuth Scopes
+        run: npm run verify:oauth
+
       - name: Type-check TypeScript
         run: npm run typecheck
 

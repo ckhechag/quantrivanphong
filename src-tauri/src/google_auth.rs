@@ -18,6 +18,7 @@ use url::Url;
 const OAUTH_CONFIG_FILE: &str = "google-oauth-config.enc";
 const TOKEN_STORE_FILE: &str = "google-oauth-tokens.enc";
 const DEFAULT_SCOPES: &[&str] = &["openid", "email", "profile"];
+const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const AUTH_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -543,7 +544,7 @@ impl GoogleAuthManager {
         &self,
         extra_scopes: Option<Vec<String>>,
         prompt: Option<String>,
-        include_existing_scopes: bool,
+        login_hint: Option<String>,
         fallback_open: F,
     ) -> AuthResult
     where
@@ -563,20 +564,15 @@ impl GoogleAuthManager {
         // Cancel any previous pending flow
         self.cancel_pending().await;
 
+        // Strict zero-sensitive-scope allowlist:
+        // Base login ALWAYS requests ONLY "openid email profile".
+        // The ONLY optional scope permitted is non-sensitive "drive.file".
         let mut scope_set: Vec<String> = DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect();
-        if include_existing_scopes {
-            let existing = load_tokens().granted_scopes;
-            for s in existing {
-                if !scope_set.contains(&s) {
-                    scope_set.push(s);
-                }
-            }
-        }
         if let Some(extra) = extra_scopes {
             for s in extra {
-                let clean = s.trim().to_string();
-                if !clean.is_empty() && !scope_set.contains(&clean) {
-                    scope_set.push(clean);
+                let clean = s.trim();
+                if clean == DRIVE_FILE_SCOPE && !scope_set.iter().any(|x| x == clean) {
+                    scope_set.push(clean.to_string());
                 }
             }
         }
@@ -594,7 +590,14 @@ impl GoogleAuthManager {
         let state = generate_random_urlsafe(24);
         let code_verifier = generate_random_urlsafe(32);
         let code_challenge = pkce_challenge(&code_verifier);
-        let prompt_val = prompt.unwrap_or_else(|| "consent select_account".to_string());
+        let is_drive_upgrade = scope_set.iter().any(|s| s == DRIVE_FILE_SCOPE);
+        let prompt_val = prompt.unwrap_or_else(|| {
+            if is_drive_upgrade {
+                "consent".to_string()
+            } else {
+                "select_account".to_string()
+            }
+        });
 
         let mut auth_url_obj = match Url::parse("https://accounts.google.com/o/oauth2/v2/auth") {
             Ok(u) => u,
@@ -611,8 +614,10 @@ impl GoogleAuthManager {
             pairs.append_pair("code_challenge_method", "S256");
             pairs.append_pair("access_type", "offline");
             pairs.append_pair("prompt", &prompt_val);
-            if include_existing_scopes {
-                pairs.append_pair("include_granted_scopes", "true");
+            // Explicitly disable automatic inheritance of any previously granted sensitive scopes
+            pairs.append_pair("include_granted_scopes", "false");
+            if let Some(hint) = login_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("login_hint", hint);
             }
         }
         let auth_url = auth_url_obj.to_string();

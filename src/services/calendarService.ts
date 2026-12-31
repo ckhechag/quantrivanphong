@@ -1,6 +1,7 @@
 import { Task } from '../types';
 import { ensureHttpUrl, getVietnamTodayISO, parseDateFlexible } from '../utils/dateUtils';
-import { format, addDays } from 'date-fns';
+import { addDays, format } from 'date-fns';
+import { ensureDesktopBridge, isDesktopRuntime } from './desktopBridge';
 
 const PRIORITY_LABELS: Record<Task['priority'], string> = {
   high: 'Cao',
@@ -8,118 +9,181 @@ const PRIORITY_LABELS: Record<Task['priority'], string> = {
   low: 'Thấp',
 };
 
-function toISODateOnly(date: Date): string {
-  return format(date, 'yyyy-MM-dd');
-}
-
-let calendarTokenRefresher: (() => Promise<string | null>) | null = null;
-
-export function setCalendarTokenRefresher(refresher: (() => Promise<string | null>) | null) {
-  calendarTokenRefresher = refresher;
-}
-
-export interface CalendarCreateResult {
-  id?: string;
-  htmlLink?: string;
-}
-
-/**
- * Create an all-day event in the user's primary Google Calendar from a MY WORK task.
- */
-export async function createEvent(accessToken: string, task: Task): Promise<CalendarCreateResult> {
+function getTaskDateRange(task: Task): { start: Date; due: Date; endExclusive: Date } {
   const todayStr = getVietnamTodayISO();
   const startDateStr = task.startDate || task.dueDate || todayStr;
   const rawDueDateStr = task.dueDate || task.startDate || todayStr;
 
-  const startParsed = parseDateFlexible(startDateStr) || new Date();
-  let dueParsed = parseDateFlexible(rawDueDateStr) || startParsed;
-  if (dueParsed.getTime() < startParsed.getTime()) {
-    dueParsed = startParsed;
+  const start = parseDateFlexible(startDateStr) || new Date();
+  let due = parseDateFlexible(rawDueDateStr) || start;
+  if (due.getTime() < start.getTime()) {
+    due = start;
   }
+  // Google Calendar & RFC 5545 all-day end date is exclusive (+1 day)
+  const endExclusive = addDays(due, 1);
+  return { start, due, endExclusive };
+}
 
-  // Google Calendar all-day end.date is exclusive
-  const endExclusive = addDays(dueParsed, 1);
-
-  const safeLink = ensureHttpUrl(task.linkUrl);
-  const descLines: string[] = [
-    `Công việc: ${task.title}`,
-  ];
+function buildTaskDetailsText(task: Task, due: Date, safeLink: string | null): string {
+  const lines: string[] = [`Công việc: ${task.title}`];
   if (task.shortDescription) {
-    descLines.push(`Mô tả ngắn: ${task.shortDescription}`);
+    lines.push(`Mô tả ngắn: ${task.shortDescription}`);
   }
   if (safeLink) {
-    descLines.push(`Đường link: ${safeLink}`);
+    lines.push(`Đường link: ${safeLink}`);
   }
-  descLines.push(`Ngày kết thúc: ${format(dueParsed, 'dd/MM/yyyy')}`);
-  descLines.push(`Mức độ ưu tiên: ${PRIORITY_LABELS[task.priority] || 'Trung bình'}`);
+  lines.push(`Ngày kết thúc: ${format(due, 'dd/MM/yyyy')}`);
+  lines.push(`Mức độ ưu tiên: ${PRIORITY_LABELS[task.priority] || 'Trung bình'}`);
   if (task.detailedNotes) {
-    descLines.push('', 'Ghi chú chi tiết:', task.detailedNotes);
+    lines.push('', 'Ghi chú chi tiết:', task.detailedNotes);
   }
-  descLines.push('', '---', 'Đồng bộ tự động từ phần mềm MY WORK (Task Pro)');
+  lines.push('', '---', 'Tạo từ phần mềm MY WORK (Zero-Scope Calendar Sync)');
+  return lines.join('\n');
+}
 
-  const body: Record<string, unknown> = {
-    summary: task.title,
-    description: descLines.join('\n'),
-    start: { date: toISODateOnly(startParsed) },
-    end: { date: toISODateOnly(endExclusive) },
-    reminders: {
-      useDefault: false,
-      overrides: [
-        { method: 'popup', minutes: 60 },
-        { method: 'email', minutes: 1440 },
-      ],
-    },
-  };
+function escapeIcsText(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/\r\n|\r|\n/g, '\\n')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,');
+}
+
+function slugifyFileName(title: string): string {
+  const normalized = title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return normalized || 'cong-viec';
+}
+
+/**
+ * Builds an official Google Calendar Template URL (Zero OAuth scope required).
+ * Users simply review the pre-filled event and click "Save" in Google Calendar.
+ */
+export function buildGoogleCalendarTemplateUrl(task: Task): string {
+  const { start, due, endExclusive } = getTaskDateRange(task);
+  const safeLink = ensureHttpUrl(task.linkUrl);
+  const datesParam = `${format(start, 'yyyyMMdd')}/${format(endExclusive, 'yyyyMMdd')}`;
+  const details = buildTaskDetailsText(task, due, safeLink);
+
+  const params = new URLSearchParams({
+    action: 'TEMPLATE',
+    text: task.title || 'Công việc MY WORK',
+    dates: datesParam,
+    details,
+  });
 
   if (safeLink) {
-    body.location = safeLink;
+    params.set('location', safeLink);
   }
 
-  const doPost = (token: string) =>
-    fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+  return `https://calendar.google.com/calendar/render?${params.toString()}`;
+}
 
-  let activeToken = accessToken;
-  let res = await doPost(activeToken);
+/**
+ * Opens the pre-filled Google Calendar event page without requesting any OAuth scope.
+ * - Desktop (Tauri v2): opens via system default browser (`opener` plugin).
+ * - Web / PWA: opens in a new browser tab with `noopener,noreferrer`.
+ */
+export function openInGoogleCalendar(task: Task): string {
+  const url = buildGoogleCalendarTemplateUrl(task);
 
-  if (res.status === 401 && calendarTokenRefresher) {
-    try {
-      const refreshedToken = await calendarTokenRefresher();
-      if (refreshedToken && refreshedToken !== activeToken) {
-        activeToken = refreshedToken;
-        res = await doPost(activeToken);
-      }
-    } catch {
-      // Keep original 401 response for standard error handling
+  if (isDesktopRuntime()) {
+    const api = ensureDesktopBridge();
+    if (api?.window?.openExternal) {
+      void api.window.openExternal(url).catch(() => {});
+      return url;
     }
   }
 
-  if (res.status === 401) {
-    const err = new Error('401: Phiên làm việc Google Lịch đã hết hạn.');
-    (err as Error & { status?: number }).status = 401;
-    throw err;
-  }
-  if (res.status === 403) {
-    const err = new Error('403: Thiếu quyền tạo sự kiện Google Lịch.');
-    (err as Error & { status?: number }).status = 403;
-    throw err;
-  }
-  if (!res.ok) {
-    const err = new Error(`Lỗi đồng bộ Google Lịch (${res.status}).`);
-    (err as Error & { status?: number }).status = res.status;
-    throw err;
+  if (typeof document !== 'undefined') {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
   }
 
-  return (await res.json()) as CalendarCreateResult;
+  return url;
+}
+
+/**
+ * Generates an RFC 5545 UTF-8 .ics calendar event string with 1-hour & 1-day VALARM reminders.
+ */
+export function buildTaskIcsContent(task: Task): string {
+  const { start, due, endExclusive } = getTaskDateRange(task);
+  const safeLink = ensureHttpUrl(task.linkUrl);
+  const details = buildTaskDetailsText(task, due, safeLink);
+  const nowUtc = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const uid = `${(task.id || 'task').replace(/[^A-Za-z0-9_-]/g, '')}-${start.getTime()}@mywork.local`;
+
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//MY WORK//Task Pro Zero-Scope Calendar//VI',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    `UID:${uid}`,
+    `DTSTAMP:${nowUtc}`,
+    `DTSTART;VALUE=DATE:${format(start, 'yyyyMMdd')}`,
+    `DTEND;VALUE=DATE:${format(endExclusive, 'yyyyMMdd')}`,
+    `SUMMARY:${escapeIcsText(task.title || 'Công việc MY WORK')}`,
+    `DESCRIPTION:${escapeIcsText(details)}`,
+    ...(safeLink ? [`LOCATION:${escapeIcsText(safeLink)}`, `URL:${safeLink}`] : []),
+    'STATUS:CONFIRMED',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:Nhắc trước 1 ngày: ${escapeIcsText(task.title || 'Công việc MY WORK')}`,
+    'TRIGGER:-P1D',
+    'END:VALARM',
+    'BEGIN:VALARM',
+    'ACTION:DISPLAY',
+    `DESCRIPTION:Nhắc trước 1 giờ: ${escapeIcsText(task.title || 'Công việc MY WORK')}`,
+    'TRIGGER:-PT1H',
+    'END:VALARM',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ];
+
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+/**
+ * Downloads an RFC 5545 .ics file compatible with Google Calendar, Outlook, and Apple Calendar.
+ */
+export function downloadTaskIcsFile(task: Task): string {
+  const icsContent = buildTaskIcsContent(task);
+  const fileName = `lich-${slugifyFileName(task.title || 'cong-viec')}.ics`;
+
+  if (typeof document !== 'undefined') {
+    const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = fileName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
+
+  return fileName;
 }
 
 export const calendarService = {
-  createEvent,
-  setCalendarTokenRefresher,
+  buildGoogleCalendarTemplateUrl,
+  openInGoogleCalendar,
+  buildTaskIcsContent,
+  downloadTaskIcsFile,
 };

@@ -193,15 +193,21 @@ fn updater_get_auto_download(state: State<'_, Arc<AppState>>) -> bool {
 async fn auth_sign_in(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
-    scopes: Option<Vec<String>>,
+    _scopes: Option<Vec<String>>,
     prompt: Option<String>,
 ) -> Result<AuthResult, String> {
     let opener = app.clone();
+    // Base login ALWAYS requests ONLY openid email profile (ZERO sensitive scopes)
     let res = state
         .auth
-        .sign_in(scopes, prompt, false, move |url| {
-            let _ = opener.opener().open_url(url, None::<&str>);
-        })
+        .sign_in(
+            None,
+            Some(prompt.unwrap_or_else(|| "select_account".to_string())),
+            None,
+            move |url| {
+                let _ = opener.opener().open_url(url, None::<&str>);
+            },
+        )
         .await;
     Ok(res)
 }
@@ -217,19 +223,43 @@ async fn google_auth_sign_in(
 }
 
 #[tauri::command]
+async fn google_auth_request_drive_scope(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    login_hint: Option<String>,
+) -> Result<AuthResult, String> {
+    let opener = app.clone();
+    let res = state
+        .auth
+        .sign_in(
+            Some(vec!["https://www.googleapis.com/auth/drive.file".to_string()]),
+            Some("consent".to_string()),
+            login_hint,
+            move |url| {
+                let _ = opener.opener().open_url(url, None::<&str>);
+            },
+        )
+        .await;
+    Ok(res)
+}
+
+#[tauri::command]
 async fn auth_request_additional_scopes(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     scopes: Vec<String>,
 ) -> Result<AuthResult, String> {
-    let opener = app.clone();
-    let res = state
-        .auth
-        .sign_in(Some(scopes), Some("consent".to_string()), true, move |url| {
-            let _ = opener.opener().open_url(url, None::<&str>);
-        })
-        .await;
-    Ok(res)
+    let drive_only: Vec<String> = scopes
+        .into_iter()
+        .filter(|s| s.trim() == "https://www.googleapis.com/auth/drive.file")
+        .collect();
+    if drive_only.is_empty() {
+        return Ok(AuthResult::err(
+            "DISALLOWED_SCOPE",
+            "MY WORK chỉ cho phép yêu cầu quyền phi nhạy cảm drive.file.",
+        ));
+    }
+    google_auth_request_drive_scope(app, state, None).await
 }
 
 #[tauri::command]
@@ -540,6 +570,7 @@ pub fn run() {
             updater_get_auto_download,
             auth_sign_in,
             google_auth_sign_in,
+            google_auth_request_drive_scope,
             auth_request_additional_scopes,
             auth_get_valid_access_token,
             auth_force_refresh_token,

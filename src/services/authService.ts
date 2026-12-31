@@ -2,8 +2,8 @@ import { User } from '../types';
 import { ElectronAuthResult } from '../electron';
 import {
   BASE_SCOPES,
-  CALENDAR_EVENTS_SCOPE,
   DRIVE_FILE_SCOPE,
+  auth,
   clearSessionMemory,
   getAccessToken,
   getGrantedScopes,
@@ -17,22 +17,15 @@ import {
   signOutUser,
 } from './firebaseService';
 import { setDriveTokenRefresher } from './driveService';
-import { setCalendarTokenRefresher } from './calendarService';
 import { ensureDesktopBridge, isDesktopRuntime } from './desktopBridge';
 
-export const ALL_REQUIRED_SCOPES = [
-  ...BASE_SCOPES,
-  DRIVE_FILE_SCOPE,
-  CALENDAR_EVENTS_SCOPE,
-];
-
 export const FIREBASE_DESKTOP_SYNC_WARNING =
-  'Đã đăng nhập Google & Drive thành công. Để đồng bộ KPI nhiều người dùng, quản trị viên cần bật Authentication (Google) trên Firebase Console.';
+  'Đã đăng nhập Google thành công. Để đồng bộ KPI nhiều người dùng, quản trị viên cần bật Authentication (Google) trên Firebase Console.';
 
 export const FIREBASE_WEB_CONFIG_NOT_FOUND_MSG =
   'Dự án Firebase chưa bật phương thức đăng nhập Google (Authentication → Sign-in method → Google).';
 
-export { BASE_SCOPES, DRIVE_FILE_SCOPE, CALENDAR_EVENTS_SCOPE, isDesktopRuntime };
+export { BASE_SCOPES, DRIVE_FILE_SCOPE, isDesktopRuntime };
 
 export interface DualAuthResult {
   user: User;
@@ -71,6 +64,10 @@ function getFirebaseErrorCode(err: unknown): string {
   if (msg.includes('auth/cancelled-popup-request')) return 'auth/cancelled-popup-request';
   if (msg.includes('auth/invalid-credential')) return 'auth/invalid-credential';
   return '';
+}
+
+function filterAllowedScopes(scopes: string[]): string[] {
+  return Array.from(new Set(scopes.filter((s) => s === DRIVE_FILE_SCOPE)));
 }
 
 function mapElectronResultToUser(res: ElectronAuthResult): User {
@@ -126,26 +123,77 @@ async function tryBridgeFirebase(
       },
       firebaseSynced: true,
     };
-  } catch (err) {
-    const code = getFirebaseErrorCode(err);
-    const warning =
-      code === 'auth/configuration-not-found' || code === 'auth/invalid-credential'
-        ? FIREBASE_DESKTOP_SYNC_WARNING
-        : FIREBASE_DESKTOP_SYNC_WARNING;
+  } catch {
     return {
       user: baseUser,
       firebaseSynced: false,
-      firebaseSyncWarning: warning,
+      firebaseSyncWarning: FIREBASE_DESKTOP_SYNC_WARNING,
     };
   }
 }
 
 /**
- * 1-tap full Sign-In (openid, email, profile, drive.file, calendar.events).
- * - Desktop App (Tauri v2 / .exe): STRICTLY invokes Rust OAuth Loopback + PKCE S256
- *   (`google_auth_sign_in`). NEVER falls back to Firebase Web signInWithPopup / signInWithRedirect.
- *   Confirms Desktop Google session immediately before attempting independent Firebase sync.
- * - Web Browser: Validates Firebase Auth config, then uses Firebase Auth signInWithPopup.
+ * Web/PWA base Sign-In: strictly openid email profile (ZERO Drive/Calendar scopes, ZERO warning).
+ */
+export async function signInWithGoogleWeb(): Promise<DualAuthResult> {
+  if (!isFirebaseAuthConfigValid()) {
+    const err: DualAuthError = {
+      code: 'auth/configuration-not-found',
+      message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
+    };
+    throw err;
+  }
+
+  try {
+    const webRes = await signInWithGoogleScopes(BASE_SCOPES, 'select_account');
+    return { ...webRes, firebaseSynced: true };
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    if (code === 'auth/configuration-not-found') {
+      const mapped: DualAuthError = {
+        code: 'auth/configuration-not-found',
+        message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
+      };
+      throw mapped;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Web/PWA on-demand non-sensitive Drive access (strictly drive.file only).
+ */
+export async function requestDriveFileAccessWeb(loginHint?: string): Promise<DualAuthResult> {
+  if (!isFirebaseAuthConfigValid()) {
+    const err: DualAuthError = {
+      code: 'auth/configuration-not-found',
+      message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
+    };
+    throw err;
+  }
+
+  const hint = loginHint || auth?.currentUser?.email || undefined;
+  try {
+    const webRes = await signInWithGoogleScopes([DRIVE_FILE_SCOPE], 'consent', hint);
+    return { ...webRes, firebaseSynced: true };
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    if (code === 'auth/configuration-not-found') {
+      const mapped: DualAuthError = {
+        code: 'auth/configuration-not-found',
+        message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
+      };
+      throw mapped;
+    }
+    throw err;
+  }
+}
+
+/**
+ * 1-tap Base Sign-In (STRICTLY openid email profile — ZERO sensitive scopes, ZERO warning).
+ * - Desktop App (Tauri v2 / .exe): invokes Rust OAuth Loopback + PKCE S256
+ *   (`google_auth_sign_in`). NEVER falls back to Firebase Web signInWithPopup.
+ * - Web / PWA Browser: invokes signInWithGoogleWeb() with BASE_SCOPES only.
  */
 export async function signInWithGoogleDualMode(options?: {
   onDesktopSessionReady?: (session: DesktopSessionReadyPayload) => void;
@@ -160,19 +208,9 @@ export async function signInWithGoogleDualMode(options?: {
       throw err;
     }
 
-    let promptMode: 'select_account' | 'consent select_account' = 'consent select_account';
-    try {
-      const status = await api.auth.getAuthStatus();
-      if (status.hasRefreshToken) {
-        promptMode = 'select_account';
-      }
-    } catch {
-      promptMode = 'consent select_account';
-    }
-
     const res = await api.auth.signIn({
-      scopes: ALL_REQUIRED_SCOPES,
-      prompt: promptMode,
+      scopes: BASE_SCOPES,
+      prompt: 'select_account',
     });
 
     if (!res.ok && !res.success) {
@@ -190,7 +228,6 @@ export async function signInWithGoogleDualMode(options?: {
 
     const desktopUser = mapElectronResultToUser(res);
 
-    // Immediately unlock UI (Google Drive, Calendar, Profile) before attempting Firebase bridge
     options?.onDesktopSessionReady?.({
       user: desktopUser,
       accessToken: res.accessToken || null,
@@ -213,42 +250,28 @@ export async function signInWithGoogleDualMode(options?: {
     };
   }
 
-  // Standard Web browser flow (strictly non-desktop only)
-  if (!isFirebaseAuthConfigValid()) {
-    const err: DualAuthError = {
-      code: 'auth/configuration-not-found',
-      message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
-    };
-    throw err;
-  }
-
-  try {
-    const webRes = await signInWithGoogleScopes(ALL_REQUIRED_SCOPES, 'select_account');
-    return { ...webRes, firebaseSynced: true };
-  } catch (err) {
-    const code = getFirebaseErrorCode(err);
-    if (code === 'auth/configuration-not-found') {
-      const mapped: DualAuthError = {
-        code: 'auth/configuration-not-found',
-        message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
-      };
-      throw mapped;
-    }
-    throw err;
-  }
+  return await signInWithGoogleWeb();
 }
 
 /**
- * Step 2/3: Incremental Authorization for Google Drive (drive.file) or Calendar (calendar.events).
- * Strictly locked to Rust Desktop OAuth when running inside Desktop App.
+ * On-demand non-sensitive authorization for Google Drive ONLY (drive.file).
+ * Any scope other than drive.file is strictly ignored.
  */
 export async function requestAdditionalGoogleScopes(
   scopes: string[],
   options?: {
+    loginHint?: string;
     onDesktopSessionReady?: (session: DesktopSessionReadyPayload) => void;
   }
 ): Promise<DualAuthResult> {
-  const safeScopes = scopes.filter((s) => s !== 'https://www.googleapis.com/auth/drive');
+  const safeScopes = filterAllowedScopes(scopes);
+  if (safeScopes.length === 0) {
+    const err: DualAuthError = {
+      code: 'DISALLOWED_SCOPE',
+      message: 'MY WORK chỉ yêu cầu quyền phi nhạy cảm drive.file khi tải tệp lên Google Drive.',
+    };
+    throw err;
+  }
 
   if (isDesktopRuntime()) {
     const api = ensureDesktopBridge();
@@ -260,12 +283,15 @@ export async function requestAdditionalGoogleScopes(
       throw err;
     }
 
-    const res = await api.auth.requestAdditionalScopes(safeScopes);
+    const res = api.auth.requestDriveScope
+      ? await api.auth.requestDriveScope(options?.loginHint)
+      : await api.auth.requestAdditionalScopes([DRIVE_FILE_SCOPE]);
+
     if (!res.ok && !res.success) {
       const err: DualAuthError = {
         cancelled: Boolean(res.cancelled),
         code: res.code,
-        message: res.error || 'Chưa được cấp thêm quyền truy cập Google.',
+        message: res.error || 'Chưa được cấp quyền lưu tệp trên Google Drive.',
       };
       throw err;
     }
@@ -300,44 +326,27 @@ export async function requestAdditionalGoogleScopes(
     };
   }
 
-  // Standard Web browser incremental authorization
-  if (!isFirebaseAuthConfigValid()) {
-    const err: DualAuthError = {
-      code: 'auth/configuration-not-found',
-      message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
-    };
-    throw err;
-  }
-
-  try {
-    const webRes = await signInWithGoogleScopes(safeScopes, 'consent');
-    return { ...webRes, firebaseSynced: true };
-  } catch (err) {
-    const code = getFirebaseErrorCode(err);
-    if (code === 'auth/configuration-not-found') {
-      const mapped: DualAuthError = {
-        code: 'auth/configuration-not-found',
-        message: FIREBASE_WEB_CONFIG_NOT_FOUND_MSG,
-      };
-      throw mapped;
-    }
-    throw err;
-  }
+  return await requestDriveFileAccessWeb(options?.loginHint);
 }
 
 /**
- * Returns a valid access token for the required scope.
+ * Returns a valid access token for the non-sensitive drive.file scope.
  */
 export async function getValidGoogleAccessToken(
   requiredScope: string = DRIVE_FILE_SCOPE,
-  interactive = false
+  interactive = false,
+  loginHint?: string
 ): Promise<{ accessToken: string | null; grantedScopes: string[] }> {
+  if (requiredScope !== DRIVE_FILE_SCOPE) {
+    return { accessToken: null, grantedScopes: getGrantedScopes() };
+  }
+
   if (isDesktopRuntime()) {
     const api = ensureDesktopBridge();
     if (!api?.auth) {
       return { accessToken: null, grantedScopes: getGrantedScopes() };
     }
-    const refreshed = await api.auth.getValidAccessToken(requiredScope);
+    const refreshed = await api.auth.getValidAccessToken(DRIVE_FILE_SCOPE);
     if (refreshed.grantedScopes?.length) {
       setGrantedScopes(refreshed.grantedScopes);
     }
@@ -356,16 +365,16 @@ export async function getValidGoogleAccessToken(
       };
     }
 
-    const granted = await requestAdditionalGoogleScopes([requiredScope]);
+    const granted = await requestAdditionalGoogleScopes([DRIVE_FILE_SCOPE], { loginHint });
     return {
       accessToken: granted.accessToken,
       grantedScopes: granted.grantedScopes,
     };
   }
 
-  // Web mode: check in-memory token & scope
+  // Web mode: check in-memory token & drive.file scope
   const currentToken = getAccessToken();
-  if (currentToken && hasGrantedScope(requiredScope)) {
+  if (currentToken && hasGrantedScope(DRIVE_FILE_SCOPE)) {
     return {
       accessToken: currentToken,
       grantedScopes: getGrantedScopes(),
@@ -379,7 +388,7 @@ export async function getValidGoogleAccessToken(
     };
   }
 
-  const granted = await requestAdditionalGoogleScopes([requiredScope]);
+  const granted = await requestDriveFileAccessWeb(loginHint);
   return {
     accessToken: granted.accessToken,
     grantedScopes: granted.grantedScopes,
@@ -387,16 +396,17 @@ export async function getValidGoogleAccessToken(
 }
 
 /**
- * Forces a fresh access token via Desktop refresh_token (used for transparent 401 retry).
+ * Forces a fresh Drive access token via Desktop refresh_token (used for transparent 401 retry).
  */
 export async function forceRefreshGoogleAccessToken(
-  requiredScope?: string
+  requiredScope: string = DRIVE_FILE_SCOPE
 ): Promise<string | null> {
+  if (requiredScope !== DRIVE_FILE_SCOPE) return null;
   if (isDesktopRuntime()) {
     const api = ensureDesktopBridge();
     if (api?.auth.forceRefreshToken) {
       try {
-        const refreshed = await api.auth.forceRefreshToken(requiredScope);
+        const refreshed = await api.auth.forceRefreshToken(DRIVE_FILE_SCOPE);
         if (refreshed.grantedScopes?.length) {
           setGrantedScopes(refreshed.grantedScopes);
         }
@@ -412,9 +422,8 @@ export async function forceRefreshGoogleAccessToken(
   return null;
 }
 
-// Register automatic transparent 401 retry refreshers for Drive & Calendar
+// Register automatic transparent 401 retry refresher for Google Drive (drive.file only)
 setDriveTokenRefresher(() => forceRefreshGoogleAccessToken(DRIVE_FILE_SCOPE));
-setCalendarTokenRefresher(() => forceRefreshGoogleAccessToken(CALENDAR_EVENTS_SCOPE));
 
 /**
  * Restores Desktop encrypted OAuth session (profile + access token + scopes) on app boot
@@ -426,7 +435,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
   accessToken: string | null;
   grantedScopes: string[];
   hasDriveAccess: boolean;
-  hasCalendarAccess: boolean;
   firebaseSynced: boolean;
   firebaseSyncWarning?: string;
   secureStorageAvailable: boolean;
@@ -440,7 +448,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
       accessToken: getAccessToken(),
       grantedScopes: scopes,
       hasDriveAccess: Boolean(getAccessToken() && scopes.includes(DRIVE_FILE_SCOPE)),
-      hasCalendarAccess: Boolean(getAccessToken() && scopes.includes(CALENDAR_EVENTS_SCOPE)),
       firebaseSynced: isFirebaseEnabled,
       secureStorageAvailable: false,
       offline: false,
@@ -455,7 +462,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
       accessToken: null,
       grantedScopes: [],
       hasDriveAccess: false,
-      hasCalendarAccess: false,
       firebaseSynced: false,
       secureStorageAvailable: false,
       offline: false,
@@ -472,7 +478,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
       accessToken: null,
       grantedScopes: [],
       hasDriveAccess: false,
-      hasCalendarAccess: false,
       firebaseSynced: false,
       secureStorageAvailable: status.secureStorageAvailable,
       offline: false,
@@ -494,9 +499,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
   const hasDriveAccess = Boolean(
     restored.accessToken && grantedScopes.includes(DRIVE_FILE_SCOPE)
   );
-  const hasCalendarAccess = Boolean(
-    restored.accessToken && grantedScopes.includes(CALENDAR_EVENTS_SCOPE)
-  );
 
   return {
     isSignedIn: true,
@@ -504,7 +506,6 @@ export async function restoreDesktopAuthSilently(): Promise<{
     accessToken: restored.accessToken || null,
     grantedScopes,
     hasDriveAccess,
-    hasCalendarAccess,
     firebaseSynced,
     firebaseSyncWarning,
     secureStorageAvailable: status.secureStorageAvailable,

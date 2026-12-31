@@ -49,7 +49,7 @@ import {
 } from '../../utils/dateUtils';
 import { FileIcon } from '../FileIcon';
 
-const MAX_LOCAL_DATAURL_BYTES = 35_000;
+const MAX_LOCAL_DATAURL_BYTES = 450 * 1024; // 450 KB raw file -> synced inline on Firestore (< 900 KB doc total)
 
 async function uploadSelectedFiles(params: {
   files: File[];
@@ -118,16 +118,22 @@ async function uploadSelectedFiles(params: {
     }
 
     let dataUrl: string | undefined;
-    if (file.size <= MAX_LOCAL_DATAURL_BYTES) {
+    if (file.size < MAX_LOCAL_DATAURL_BYTES) {
       try {
         dataUrl = await fileToDataUrl(file);
+        if (!token) {
+          onNotify(
+            `Tệp "${file.name}" (${formatFileSize(file.size)}) sẽ được đồng bộ trực tiếp qua Firestore để người nhận tải về ngay.`,
+            'info'
+          );
+        }
       } catch {
         dataUrl = undefined;
       }
     } else {
       onNotify(
-        `Tệp "${file.name}" (${formatFileSize(file.size)}) cần kết nối Google Drive để chia sẻ sang tài khoản khác.`,
-        'info'
+        `Tệp "${file.name}" (${formatFileSize(file.size)}) lớn hơn 450 KB, vui lòng kết nối Google Drive (drive.file) để chia sẻ sang tài khoản khác.`,
+        'error'
       );
     }
 

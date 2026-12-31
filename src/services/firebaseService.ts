@@ -163,28 +163,32 @@ export function getFirebaseProjectId(): string {
   return resolvedFirebaseConfig.projectId.trim();
 }
 
-// Least-privilege & Incremental Authorization scopes
+// Zero-warning least-privilege scopes:
+// - Base Sign-In: strictly openid, email, profile (NO Drive/Calendar scopes)
+// - On-demand File Upload: strictly non-sensitive drive.file ONLY
 export const BASE_SCOPES = ['openid', 'email', 'profile'];
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
-export const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
-export const WORKSPACE_SCOPES = [DRIVE_FILE_SCOPE, CALENDAR_EVENTS_SCOPE];
+const ALLOWED_EXTRA_SCOPES = new Set<string>([DRIVE_FILE_SCOPE]);
 
 function createGoogleProvider(
   scopes: string[] = BASE_SCOPES,
-  promptMode: 'select_account' | 'consent' | 'none' = 'select_account'
+  promptMode: 'select_account' | 'consent' = 'select_account',
+  loginHint?: string
 ): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
-  const uniqueScopes = Array.from(
-    new Set([...BASE_SCOPES, ...scopes.filter((s) => s !== 'https://www.googleapis.com/auth/drive')])
+  const extraNonSensitive = Array.from(
+    new Set(scopes.filter((s) => ALLOWED_EXTRA_SCOPES.has(s)))
   );
-  for (const scope of uniqueScopes) {
-    if (scope === 'openid' || scope === 'email' || scope === 'profile') continue;
+  // Base login NEVER calls addScope(...) so Google shows ZERO unverified-app warning
+  for (const scope of extraNonSensitive) {
     provider.addScope(scope);
   }
   const params: Record<string, string> = {
-    include_granted_scopes: 'true',
     prompt: promptMode === 'consent' ? 'consent select_account' : 'select_account',
   };
+  if (loginHint && loginHint.trim()) {
+    params.login_hint = loginHint.trim();
+  }
   provider.setCustomParameters(params);
   return provider;
 }
@@ -338,11 +342,14 @@ export async function signInWithGoogle(forceConsent = false): Promise<{
 }
 
 /**
- * Incremental Authorization for Web Google Sign-In using include_granted_scopes=true.
+ * On-demand authorization for Web Google Sign-In.
+ * Base Sign-In passes ONLY BASE_SCOPES (zero extra scopes, zero warning).
+ * Only the non-sensitive drive.file scope is permitted when explicitly requested.
  */
 export async function signInWithGoogleScopes(
   requestedScopes: string[] = BASE_SCOPES,
-  promptMode: 'select_account' | 'consent' = 'select_account'
+  promptMode: 'select_account' | 'consent' = 'select_account',
+  loginHint?: string
 ): Promise<{
   user: User;
   accessToken: string | null;
@@ -350,14 +357,26 @@ export async function signInWithGoogleScopes(
 }> {
   isSigningIn = true;
   try {
-    const mergedRequest = Array.from(new Set([...BASE_SCOPES, ...cachedGrantedScopes, ...requestedScopes]));
-    const provider = createGoogleProvider(mergedRequest, promptMode);
+    const allowedExtras = Array.from(
+      new Set(requestedScopes.filter((s) => ALLOWED_EXTRA_SCOPES.has(s)))
+    );
+    const provider = createGoogleProvider(
+      [...BASE_SCOPES, ...allowedExtras],
+      promptMode,
+      loginHint
+    );
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (credential?.accessToken) {
       cachedAccessToken = credential.accessToken;
     }
-    const nextScopes = Array.from(new Set([...cachedGrantedScopes, ...mergedRequest]));
+    const nextScopes = Array.from(
+      new Set([
+        ...BASE_SCOPES,
+        ...cachedGrantedScopes.filter((s) => ALLOWED_EXTRA_SCOPES.has(s)),
+        ...allowedExtras,
+      ])
+    );
     cachedGrantedScopes = nextScopes;
     return {
       user: mapFirebaseUser(result.user, cachedAccessToken),

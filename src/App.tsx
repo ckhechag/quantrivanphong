@@ -36,7 +36,6 @@ import {
   subscribeToAuth,
 } from './services/firebaseService';
 import {
-  CALENDAR_EVENTS_SCOPE,
   DRIVE_FILE_SCOPE,
   DualAuthError,
   FIREBASE_DESKTOP_SYNC_WARNING,
@@ -219,9 +218,14 @@ function MyWorkAppContent({
     revokedAdmins,
     isInitialLoading: isLoadingKpi,
     isSyncing: isSyncingKpi,
+    cloudSyncStatus,
+    cloudErrorCode,
+    cloudErrorMessage,
     syncNotice: kpiSyncNotice,
     clearSyncNotice: clearKpiSyncNotice,
+    reportCloudError,
     refreshKpiRole,
+    checkRoleFromServer,
     resetKpiState,
   } = useKpiData();
 
@@ -640,7 +644,7 @@ function MyWorkAppContent({
       notify(
         result.firebaseSynced || !desktopMode
           ? `Đã đăng nhập thành công: ${result.user.name}`
-          : `Đã đăng nhập Google & Drive thành công: ${result.user.name}`,
+          : `Đã đăng nhập Google thành công: ${result.user.name}`,
         'success'
       );
       return result.accessToken;
@@ -663,6 +667,7 @@ function MyWorkAppContent({
       if (desktopMode) setShowAuthWaiting(true);
       try {
         const result = await requestAdditionalGoogleScopes([scope], {
+          loginHint: user.email || undefined,
           onDesktopSessionReady: (session) => {
             desktopSessionActiveRef.current = true;
             setUser(session.user);
@@ -687,8 +692,6 @@ function MyWorkAppContent({
         const label =
           scope === DRIVE_FILE_SCOPE
             ? 'Google Drive (drive.file)'
-            : scope === CALENDAR_EVENTS_SCOPE
-            ? 'Google Lịch (calendar.events)'
             : scope;
         notify(`Đã kết nối thành công ${label}!`, 'success');
         return result.accessToken;
@@ -701,7 +704,7 @@ function MyWorkAppContent({
         setIsSigningIn(false);
       }
     },
-    [handleAuthError, notify]
+    [handleAuthError, notify, user.email]
   );
 
   useEffect(() => {
@@ -712,7 +715,11 @@ function MyWorkAppContent({
     async (interactive: boolean, requiredScope: string = DRIVE_FILE_SCOPE): Promise<string | null> => {
       try {
         // Always attempt silent token refresh first without flashing the browser waiting modal
-        const silent = await getValidGoogleAccessToken(requiredScope, false);
+        const silent = await getValidGoogleAccessToken(
+          requiredScope,
+          false,
+          user.email || undefined
+        );
         if (silent.grantedScopes.length > 0) {
           setGrantedScopes(silent.grantedScopes);
         }
@@ -725,7 +732,11 @@ function MyWorkAppContent({
         if (!interactive) return null;
 
         if (isElectron) setShowAuthWaiting(true);
-        const granted = await getValidGoogleAccessToken(requiredScope, true);
+        const granted = await getValidGoogleAccessToken(
+          requiredScope,
+          true,
+          user.email || undefined
+        );
         if (granted.grantedScopes.length > 0) {
           setGrantedScopes(granted.grantedScopes);
         }
@@ -740,7 +751,7 @@ function MyWorkAppContent({
         if (isElectron) setShowAuthWaiting(false);
       }
     },
-    [handleAuthError, isElectron]
+    [handleAuthError, isElectron, user.email]
   );
 
   const handleCancelPendingAuth = useCallback(async () => {
@@ -1356,7 +1367,7 @@ function MyWorkAppContent({
               type="button"
               disabled={isSigningIn}
               onClick={() => void handleGoogleSignIn()}
-              title="Đăng nhập 1 lần để tự động đồng bộ Google Drive, Google Lịch và dữ liệu đám mây"
+              title="Đăng nhập Google (chỉ quyền hồ sơ cơ bản, không cảnh báo nhạy cảm)"
               className="relative gsi-material-button text-xs sm:text-sm py-1.5 px-3 disabled:opacity-65 disabled:cursor-not-allowed"
             >
               {isSigningIn ? (
@@ -1448,8 +1459,13 @@ function MyWorkAppContent({
                 revokedAdmins={revokedAdmins}
                 isLoadingKpi={isLoadingKpi}
                 isSyncing={isSyncingKpi}
+                cloudSyncStatus={cloudSyncStatus}
+                cloudErrorCode={cloudErrorCode}
+                cloudErrorMessage={cloudErrorMessage}
                 syncNotice={kpiSyncNotice}
                 onDismissSyncNotice={clearKpiSyncNotice}
+                onReportCloudError={reportCloudError}
+                onCheckRoleFromServer={checkRoleFromServer}
                 isSigningIn={isSigningIn}
                 focusAssignmentId={focusAssignmentId}
                 openSystemAdminTick={openSystemAdminTick}

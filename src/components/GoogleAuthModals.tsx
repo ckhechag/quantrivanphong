@@ -13,7 +13,7 @@ import {
   Lock,
 } from 'lucide-react';
 import { User } from '../types';
-import { CALENDAR_EVENTS_SCOPE, DRIVE_FILE_SCOPE } from '../services/authService';
+import { DRIVE_FILE_SCOPE } from '../services/authService';
 
 interface GoogleAuthWaitingModalProps {
   onReopen: () => void;
@@ -99,35 +99,37 @@ export const GooglePrivacyModal: React.FC<GooglePrivacyModalProps> = ({
   onSignOut,
 }) => {
   const hasDrive = grantedScopes.includes(DRIVE_FILE_SCOPE);
-  const hasCalendar = grantedScopes.includes(CALENDAR_EVENTS_SCOPE);
 
   const scopeRows = [
     {
       id: 'base',
-      label: 'Hồ sơ cơ bản',
-      description: 'Đọc họ tên, địa chỉ email và ảnh đại diện để định danh tài khoản làm việc.',
+      label: 'Hồ sơ cơ bản (openid, email, profile)',
+      description: 'Đọc họ tên, địa chỉ email và ảnh đại diện để định danh tài khoản. Không hiển thị cảnh báo ứng dụng chưa xác minh.',
       icon: UserIcon,
       granted: true,
       actionLabel: '',
+      statusLabel: 'Đã cấp',
       scope: '',
     },
     {
       id: 'drive',
-      label: 'Lưu trữ tệp MY WORK trên Drive',
-      description: 'Chỉ truy cập thư mục và tệp do chính MY WORK tạo ra (drive.file). Không đọc các tệp cá nhân khác của bạn.',
+      label: 'Lưu trữ tệp MY WORK trên Drive (phi nhạy cảm)',
+      description: 'Chỉ truy cập thư mục và tệp do chính MY WORK tạo ra (drive.file). Chỉ yêu cầu đúng 1 lần khi bạn tải tệp.',
       icon: HardDrive,
       granted: hasDrive,
       actionLabel: 'Kết nối Google Drive',
+      statusLabel: 'Đã cấp',
       scope: DRIVE_FILE_SCOPE,
     },
     {
       id: 'calendar',
-      label: 'Đồng bộ sự kiện Google Lịch',
-      description: 'Chỉ thêm/cập nhật sự kiện nhắc việc từ MY WORK sang Google Lịch (calendar.events).',
+      label: 'Thêm sự kiện Google Lịch (Không cần quyền OAuth)',
+      description: 'Dùng liên kết mẫu Google Calendar và xuất tệp .ics tiêu chuẩn RFC 5545 — hoàn toàn không xin quyền nhạy cảm.',
       icon: Calendar,
-      granted: hasCalendar,
-      actionLabel: 'Kết nối Google Lịch',
-      scope: CALENDAR_EVENTS_SCOPE,
+      granted: true,
+      actionLabel: '',
+      statusLabel: 'Sẵn sàng',
+      scope: '',
     },
   ];
 
@@ -189,7 +191,7 @@ export const GooglePrivacyModal: React.FC<GooglePrivacyModalProps> = ({
               {isElectron && !firebaseSynced && (
                 <p className="text-[11px] font-medium text-amber-700 mt-1 leading-relaxed">
                   {firebaseSyncWarning ||
-                    'Đã đăng nhập Google & Drive thành công. Để đồng bộ KPI nhiều người dùng, quản trị viên cần bật Authentication (Google) trên Firebase Console.'}
+                    'Đã đăng nhập Google thành công. Để đồng bộ KPI nhiều người dùng, quản trị viên cần bật Authentication (Google) trên Firebase Console.'}
                 </p>
               )}
             </div>
@@ -229,7 +231,7 @@ export const GooglePrivacyModal: React.FC<GooglePrivacyModalProps> = ({
                     {row.granted ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 whitespace-nowrap">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        Đã cấp
+                        {row.statusLabel}
                       </span>
                     ) : (
                       <button

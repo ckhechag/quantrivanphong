@@ -54,6 +54,10 @@ jobs:
         shell: pwsh
         run: npm run verify:khmer
 
+      - name: Verify Zero Sensitive OAuth Scopes
+        shell: pwsh
+        run: npm run verify:oauth
+
       - name: Generate icon suite (Web + Tauri v2)
         shell: pwsh
         run: npm run ensure:icon

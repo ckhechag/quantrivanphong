@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { User } from '../types';
 import {
   KpiAccount,
@@ -16,13 +17,17 @@ import {
   RevokedAccountRecord,
   SystemRole,
 } from '../types/kpi';
+import { db, sanitizeFirestoreData } from '../services/firebaseService';
 import {
-  isPermissionDeniedError,
+  canSyncKpiWithFirestore,
+  fetchMyKpiAccountFromServer,
+  formatFirestoreSyncError,
+  isAccountActive,
   isSystemAdminEmail,
+  markKpiAccountActivated,
   normalizeEmail,
   readKpiUserCache,
   resolveSystemRole,
-  resolveUserRole,
   subscribeKpiAccounts,
   subscribeKpiAssignments,
   subscribeKpiNotifications,
@@ -31,8 +36,8 @@ import {
 } from '../services/kpiService';
 
 const SAFETY_LOADING_TIMEOUT_MS = 2000;
-const PERMISSION_DENIED_NOTICE =
-  'Chế độ đồng bộ Firestore đang bị giới hạn quyền (cần Publish firestore.rules). Đang chạy mượt ở chế độ cục bộ.';
+
+export type CloudSyncStatus = 'synced' | 'syncing' | 'error' | 'offline';
 
 export interface KpiDataContextValue {
   kpiAccount: KpiAccount | null;
@@ -44,9 +49,19 @@ export interface KpiDataContextValue {
   revokedAdmins: RevokedAccountRecord[];
   isInitialLoading: boolean;
   isSyncing: boolean;
+  cloudSyncStatus: CloudSyncStatus;
+  cloudErrorCode: string | null;
+  cloudErrorMessage: string | null;
   syncNotice: string | null;
   clearSyncNotice: () => void;
+  reportCloudError: (err: unknown) => void;
   refreshKpiRole: () => void;
+  checkRoleFromServer: () => Promise<{
+    granted: boolean;
+    role: KpiRole | null;
+    errorCode?: string;
+    errorMessage?: string;
+  }>;
   resetKpiState: () => void;
 }
 
@@ -75,6 +90,9 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
   const [revokedAdmins, setRevokedAdmins] = useState<RevokedAccountRecord[]>([]);
   const [isInitialLoading, setIsInitialLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('offline');
+  const [cloudErrorCode, setCloudErrorCode] = useState<string | null>(null);
+  const [cloudErrorMessage, setCloudErrorMessage] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -83,9 +101,11 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
   const onRevokedRef = useRef(onRevokedDetected);
   const onRulesWarningRef = useRef(onRulesWarning);
   const lastRulesToastEmailRef = useRef<string>('');
+  const userRef = useRef(user);
 
   onRevokedRef.current = onRevokedDetected;
   onRulesWarningRef.current = onRulesWarning;
+  userRef.current = user;
 
   const cleanEmail = isAuthenticated ? normalizeEmail(user.email) : '';
   const isOwnerSync = Boolean(cleanEmail && isSystemAdminEmail(cleanEmail));
@@ -102,6 +122,21 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     [isAuthenticated, user.email, kpiAccount]
   );
 
+  const reportCloudError = useCallback(
+    (err: unknown) => {
+      const formatted = formatFirestoreSyncError(err);
+      setCloudSyncStatus('error');
+      setCloudErrorCode(formatted.code);
+      setCloudErrorMessage(formatted.message);
+      setSyncNotice(formatted.message);
+      if (formatted.code === 'permission-denied' && lastRulesToastEmailRef.current !== cleanEmail) {
+        lastRulesToastEmailRef.current = cleanEmail;
+        onRulesWarningRef.current?.(formatted.message);
+      }
+    },
+    [cleanEmail]
+  );
+
   const resetKpiState = useCallback(() => {
     setKpiAccount(null);
     setKpiRole(null);
@@ -111,6 +146,9 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     setRevokedAdmins([]);
     setIsInitialLoading(false);
     setIsSyncing(false);
+    setCloudSyncStatus('offline');
+    setCloudErrorCode(null);
+    setCloudErrorMessage(null);
     setSyncNotice(null);
     initialNotifLoadedRef.current = false;
     seenNativeNotifIdsRef.current.clear();
@@ -125,14 +163,83 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     setSyncNotice(null);
   }, []);
 
-  // Phase 1: Instant Cache-First hydration + parallel role resolution + 2000ms safety timeout
+  const checkRoleFromServer = useCallback(async () => {
+    const activeUser = userRef.current;
+    const targetEmail = normalizeEmail(activeUser.email);
+    if (!isAuthenticated || !targetEmail) {
+      return { granted: false, role: null };
+    }
+    if (isSystemAdminEmail(targetEmail)) {
+      setKpiRole('admin');
+      setCloudSyncStatus('synced');
+      setCloudErrorCode(null);
+      setCloudErrorMessage(null);
+      return { granted: true, role: 'admin' as KpiRole };
+    }
+
+    setIsSyncing(true);
+    try {
+      const res = await fetchMyKpiAccountFromServer(activeUser);
+      if (res.errorCode) {
+        setCloudSyncStatus('error');
+        setCloudErrorCode(res.errorCode);
+        setCloudErrorMessage(res.errorMessage || null);
+        setSyncNotice(res.errorMessage || null);
+        return {
+          granted: false,
+          role: null,
+          errorCode: res.errorCode,
+          errorMessage: res.errorMessage,
+        };
+      }
+      if (res.revoked) {
+        resetKpiState();
+        onRevokedRef.current(res.revoked);
+        return { granted: false, role: null };
+      }
+      if (res.account && isAccountActive(res.account)) {
+        setKpiAccount(res.account);
+        setKpiRole(res.account.role);
+        setCloudSyncStatus('synced');
+        setCloudErrorCode(null);
+        setCloudErrorMessage(null);
+        setSyncNotice(null);
+        writeKpiUserCache(targetEmail, { account: res.account, role: res.account.role });
+        void markKpiAccountActivated(activeUser, res.account);
+        setRefreshTick((t) => t + 1);
+        return { granted: true, role: res.account.role };
+      }
+      setKpiAccount(res.account);
+      setKpiRole(null);
+      setCloudSyncStatus('synced');
+      setCloudErrorCode(null);
+      setCloudErrorMessage(null);
+      writeKpiUserCache(targetEmail, { account: res.account, role: null });
+      return { granted: false, role: null };
+    } catch (err) {
+      const formatted = formatFirestoreSyncError(err);
+      setCloudSyncStatus('error');
+      setCloudErrorCode(formatted.code);
+      setCloudErrorMessage(formatted.message);
+      setSyncNotice(formatted.message);
+      return {
+        granted: false,
+        role: null,
+        errorCode: formatted.code,
+        errorMessage: formatted.message,
+      };
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [isAuthenticated, resetKpiState]);
+
+  // STEP A: Instant Cache Hydration + 2 Single-Doc Real-Time Listeners (NEVER list before role is known!)
   useEffect(() => {
     if (!isAuthenticated || !cleanEmail) {
       resetKpiState();
       return;
     }
 
-    let cancelled = false;
     const cached = readKpiUserCache(cleanEmail);
     const hasCache = Boolean(cached);
 
@@ -145,7 +252,6 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
       if (!isOwnerSync && cached.role !== undefined) setKpiRole(cached.role);
     }
 
-    // Zero-blank-wait: owner OR cached users NEVER see a full-screen skeleton!
     if (isOwnerSync || hasCache) {
       setIsInitialLoading(false);
       if (isOwnerSync) {
@@ -155,77 +261,197 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
       setIsInitialLoading(true);
     }
 
-    setIsSyncing(true);
+    setCloudErrorCode(null);
+    setCloudErrorMessage(null);
     setSyncNotice(null);
 
-    // Safety fuse: NEVER stay on skeleton longer than 2000ms under any circumstance
+    const activeUser = userRef.current;
+    if (!canSyncKpiWithFirestore(activeUser)) {
+      setIsInitialLoading(false);
+      setIsSyncing(false);
+      setCloudSyncStatus('offline');
+      return;
+    }
+
+    setIsSyncing(true);
+    setCloudSyncStatus('syncing');
+
+    // Safety fuse: NEVER stay stuck on skeleton longer than 2000ms
     const safetyTimer = window.setTimeout(() => {
-      if (!cancelled) {
-        setIsInitialLoading(false);
-      }
+      setIsInitialLoading(false);
     }, SAFETY_LOADING_TIMEOUT_MS);
 
-    void (async () => {
-      try {
-        const res = await resolveUserRole(user);
-        if (cancelled) return;
+    // Owner (ckhechag@gmail.com): immediately granted, softly sync system_admins doc
+    if (isOwnerSync) {
+      const now = Date.now();
+      void setDoc(
+        doc(db, 'system_admins', cleanEmail),
+        sanitizeFirestoreData({
+          id: cleanEmail,
+          email: cleanEmail,
+          fullName: (activeUser.name || 'Admin hệ thống').slice(0, 200),
+          role: 'system_admin',
+          ...(activeUser.id && activeUser.id !== 'guest' ? { userUid: activeUser.id } : {}),
+          lastLoginAt: now,
+          updatedAt: now,
+        }),
+        { merge: true }
+      ).catch((err) => {
+        reportCloudError(err);
+      });
 
-        if (res.rulesWarning) {
-          setSyncNotice(PERMISSION_DENIED_NOTICE);
-          if (lastRulesToastEmailRef.current !== cleanEmail) {
-            lastRulesToastEmailRef.current = cleanEmail;
-            onRulesWarningRef.current?.(res.rulesWarning);
+      const unsubOwnerProfile = onSnapshot(
+        doc(db, 'kpi_accounts', cleanEmail),
+        (snap) => {
+          if (snap.exists()) {
+            const acc = snap.data() as KpiAccount;
+            setKpiAccount(acc);
+            writeKpiUserCache(cleanEmail, { account: acc, role: 'admin' });
+            void markKpiAccountActivated(userRef.current, acc);
           }
-        }
-
-        if (res.revokedRecord && !isOwnerSync) {
+          setCloudSyncStatus('synced');
+          setCloudErrorCode(null);
+          setCloudErrorMessage(null);
+          setIsInitialLoading(false);
           window.clearTimeout(safetyTimer);
+        },
+        (err) => {
+          reportCloudError(err);
+          setIsInitialLoading(false);
+          window.clearTimeout(safetyTimer);
+        }
+      );
+
+      return () => {
+        window.clearTimeout(safetyTimer);
+        unsubOwnerProfile();
+      };
+    }
+
+    // Non-owner: strictly open 2 single-doc real-time listeners (revoked_admins/{myEmail} & kpi_accounts/{myEmail})
+    const unsubRevokedSelf = onSnapshot(
+      doc(db, 'revoked_admins', cleanEmail),
+      (snap) => {
+        if (snap.exists()) {
+          window.clearTimeout(safetyTimer);
+          const rec = snap.data() as RevokedAccountRecord;
           resetKpiState();
-          onRevokedRef.current(res.revokedRecord);
+          onRevokedRef.current(rec);
+        }
+      },
+      (err) => {
+        reportCloudError(err);
+      }
+    );
+
+    let unsubTenantRevoked: (() => void) | null = null;
+    let currentTenantWatched = '';
+
+    const unsubMyAccount = onSnapshot(
+      doc(db, 'kpi_accounts', cleanEmail),
+      (snap) => {
+        window.clearTimeout(safetyTimer);
+        setIsInitialLoading(false);
+        setIsSyncing(false);
+
+        if (!snap.exists()) {
+          setKpiAccount(null);
+          setKpiRole(null);
+          setKpiAccounts([]);
+          setKpiAssignments([]);
+          setKpiNotifications([]);
+          setCloudSyncStatus('synced');
+          setCloudErrorCode(null);
+          setCloudErrorMessage(null);
+          writeKpiUserCache(cleanEmail, { account: null, role: null });
+          if (unsubTenantRevoked) {
+            unsubTenantRevoked();
+            unsubTenantRevoked = null;
+            currentTenantWatched = '';
+          }
           return;
         }
 
-        const nextRole: KpiRole | null = res.systemRole === 'system_admin' ? 'admin' : res.kpiRole;
-        setKpiAccount(res.account);
-        setKpiRole(nextRole);
-        writeKpiUserCache(cleanEmail, { account: res.account, role: nextRole });
-      } catch (err) {
-        if (!cancelled) {
-          if (isOwnerSync) {
-            setKpiRole('admin');
-          } else if (!cached) {
-            setKpiRole(null);
-          }
-          if (isPermissionDeniedError(err)) {
-            setSyncNotice(PERMISSION_DENIED_NOTICE);
-          }
+        const acc = snap.data() as KpiAccount;
+        const active = isAccountActive(acc);
+
+        setKpiAccount(acc);
+        setCloudSyncStatus('synced');
+        setCloudErrorCode(null);
+        setCloudErrorMessage(null);
+        setSyncNotice(null);
+
+        if (!active) {
+          setKpiRole(null);
+          writeKpiUserCache(cleanEmail, { account: acc, role: null });
+          return;
         }
-      } finally {
+
+        setKpiRole(acc.role);
+        writeKpiUserCache(cleanEmail, { account: acc, role: acc.role });
+
+        // Immediately record activatedAt + lastLoginAt + userUid so Principal sees "Đã kích hoạt" live
+        void markKpiAccountActivated(userRef.current, acc);
+
+        // If user belongs to a Principal tenant, watch tenant revocation in real time
+        const tenantEmail = normalizeEmail(acc.tenantAdminEmail);
+        if (acc.role === 'user' && tenantEmail && tenantEmail !== cleanEmail) {
+          if (currentTenantWatched !== tenantEmail) {
+            if (unsubTenantRevoked) unsubTenantRevoked();
+            currentTenantWatched = tenantEmail;
+            unsubTenantRevoked = onSnapshot(
+              doc(db, 'revoked_admins', tenantEmail),
+              (tSnap) => {
+                if (tSnap.exists()) {
+                  const rec = tSnap.data() as RevokedAccountRecord;
+                  resetKpiState();
+                  onRevokedRef.current(rec);
+                }
+              },
+              () => {
+                // Ignore transient errors on tenant check
+              }
+            );
+          }
+        } else if (unsubTenantRevoked) {
+          unsubTenantRevoked();
+          unsubTenantRevoked = null;
+          currentTenantWatched = '';
+        }
+      },
+      (err) => {
         window.clearTimeout(safetyTimer);
-        if (!cancelled) {
-          setIsInitialLoading(false);
-          setIsSyncing(false);
-        }
+        setIsInitialLoading(false);
+        setIsSyncing(false);
+        reportCloudError(err);
       }
-    })();
+    );
 
     return () => {
-      cancelled = true;
       window.clearTimeout(safetyTimer);
+      unsubRevokedSelf();
+      unsubMyAccount();
+      if (unsubTenantRevoked) unsubTenantRevoked();
     };
-  }, [isAuthenticated, user.id, cleanEmail, isOwnerSync, refreshTick, resetKpiState]);
+  }, [isAuthenticated, user.id, cleanEmail, isOwnerSync, refreshTick, resetKpiState, reportCloudError]);
 
-  // Phase 2: Keep-Alive Real-Time Listeners (mounted ONCE at App level — zero reload on tab switch)
+  // STEP B: Role-Scoped Collection Listeners (ONLY after Step A confirms active role!)
   useEffect(() => {
     if (!isAuthenticated || !cleanEmail || !effectiveKpiRole) return;
-    if (!isOwnerSync && kpiAccount && !kpiAccount.isActive) return;
+    if (!isOwnerSync && kpiAccount && !isAccountActive(kpiAccount)) return;
+    const activeUser = userRef.current;
+    if (!canSyncKpiWithFirestore(activeUser)) return;
 
     const isAdmin = effectiveKpiRole === 'admin';
-    let accountsSettled = false;
+    let accountsSettled = !isAdmin && !isOwnerSync; // User role skips collection(kpi_accounts)!
     let assignmentsSettled = false;
+
     const markSettled = () => {
       if (accountsSettled && assignmentsSettled) {
         setIsSyncing(false);
+        setCloudSyncStatus('synced');
+        setCloudErrorCode(null);
+        setCloudErrorMessage(null);
       }
       setIsInitialLoading(false);
     };
@@ -233,33 +459,35 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     const handleSyncError = (err: unknown) => {
       setIsInitialLoading(false);
       setIsSyncing(false);
-      if (isPermissionDeniedError(err)) {
-        setSyncNotice(PERMISSION_DENIED_NOTICE);
-      }
+      reportCloudError(err);
     };
 
     setIsSyncing(true);
 
-    const unsubAccounts = subscribeKpiAccounts(
-      user,
-      isAdmin,
-      (list) => {
-        accountsSettled = true;
-        setKpiAccounts(list);
-        writeKpiUserCache(cleanEmail, { accounts: list });
-        const mine = list.find((a) => normalizeEmail(a.email) === cleanEmail);
-        if (mine) {
-          setKpiAccount(mine);
-          writeKpiUserCache(cleanEmail, { account: mine });
-        }
-        markSettled();
-      },
-      handleSyncError
-    );
+    // User role NEVER lists kpi_accounts collection (uses single-doc myAccount from Step A)
+    const unsubAccounts =
+      isAdmin || isOwnerSync
+        ? subscribeKpiAccounts(
+            activeUser,
+            true,
+            (list) => {
+              accountsSettled = true;
+              setKpiAccounts(list);
+              writeKpiUserCache(cleanEmail, { accounts: list });
+              const mine = list.find((a) => normalizeEmail(a.email) === cleanEmail);
+              if (mine) {
+                setKpiAccount(mine);
+                writeKpiUserCache(cleanEmail, { account: mine });
+              }
+              markSettled();
+            },
+            handleSyncError
+          )
+        : () => {};
 
     const unsubAssignments = subscribeKpiAssignments(
-      user,
-      isAdmin,
+      activeUser,
+      isAdmin || isOwnerSync,
       (list) => {
         assignmentsSettled = true;
         setKpiAssignments(list);
@@ -270,7 +498,7 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
     );
 
     const unsubNotifications = subscribeKpiNotifications(
-      user,
+      activeUser,
       (list) => {
         const strictMine = list.filter((n) => normalizeEmail(n.recipientEmail) === cleanEmail);
         setKpiNotifications(strictMine);
@@ -299,7 +527,7 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
 
     const unsubRevokedList = isOwnerSync
       ? subscribeRevokedAdmins(
-          user,
+          activeUser,
           (list) => {
             setRevokedAdmins(list);
             writeKpiUserCache(cleanEmail, { revokedAdmins: list });
@@ -320,37 +548,65 @@ export const KpiDataProvider: React.FC<KpiDataProviderProps> = ({
       unsubNotifications();
       unsubRevokedList();
     };
-  }, [isAuthenticated, user.id, cleanEmail, effectiveKpiRole, isOwnerSync, kpiAccount?.isActive]);
+  }, [
+    isAuthenticated,
+    user.id,
+    cleanEmail,
+    effectiveKpiRole,
+    isOwnerSync,
+    kpiAccount?.isActive,
+    kpiAccount?.status,
+    refreshTick,
+    reportCloudError,
+  ]);
+
+  // Keep user's own single-doc profile mirrored in kpiAccounts for User role components
+  const effectiveKpiAccounts = useMemo(() => {
+    if (effectiveKpiRole === 'user' && !isOwnerSync) {
+      return kpiAccount ? [kpiAccount] : [];
+    }
+    return kpiAccounts;
+  }, [effectiveKpiRole, isOwnerSync, kpiAccount, kpiAccounts]);
 
   const value = useMemo<KpiDataContextValue>(
     () => ({
       kpiAccount,
       kpiRole: effectiveKpiRole,
       systemRole,
-      kpiAccounts,
+      kpiAccounts: effectiveKpiAccounts,
       kpiAssignments,
       kpiNotifications,
       revokedAdmins,
       isInitialLoading,
       isSyncing,
+      cloudSyncStatus,
+      cloudErrorCode,
+      cloudErrorMessage,
       syncNotice,
       clearSyncNotice,
+      reportCloudError,
       refreshKpiRole,
+      checkRoleFromServer,
       resetKpiState,
     }),
     [
       kpiAccount,
       effectiveKpiRole,
       systemRole,
-      kpiAccounts,
+      effectiveKpiAccounts,
       kpiAssignments,
       kpiNotifications,
       revokedAdmins,
       isInitialLoading,
       isSyncing,
+      cloudSyncStatus,
+      cloudErrorCode,
+      cloudErrorMessage,
       syncNotice,
       clearSyncNotice,
+      reportCloudError,
       refreshKpiRole,
+      checkRoleFromServer,
       resetKpiState,
     ]
   );
