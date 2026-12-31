@@ -3,7 +3,6 @@ import {
   doc,
   getDoc,
   getDocFromServer,
-  getDocs,
   getDocsFromServer,
   setDoc,
   updateDoc,
@@ -11,8 +10,8 @@ import {
   onSnapshot,
   query,
   where,
-  limit,
   writeBatch,
+  serverTimestamp,
   DocumentReference,
   Unsubscribe,
 } from 'firebase/firestore';
@@ -25,6 +24,7 @@ import {
   KpiClassification,
   KpiHistoryLog,
   KpiNotification,
+  KpiNotificationType,
   KpiPeriodMode,
   KpiPeriodStats,
   KpiPriority,
@@ -40,20 +40,15 @@ import {
   auth,
   isFirebaseEnabled,
   canUseFirestore,
+  ensureFirebaseAuthReady,
   sanitizeFirestoreData,
-  safeLocalRead,
-  safeLocalSave,
-  handleFirestoreError,
   getFirebaseProjectId,
   getFirebaseDatabaseId,
-  OperationType,
 } from './firebaseService';
 import { generateId, getVietnamDateParts, parseDateFlexible, ensureHttpUrl } from '../utils/dateUtils';
 import { User } from '../types';
-
 import { driveService } from './driveService';
 import {
-  DEFAULT_PRINCIPAL_ADMIN_EMAILS,
   PRIMARY_SYSTEM_ADMIN_EMAIL,
   getSeedPrincipalEmails,
   getSystemAdminEmails,
@@ -64,24 +59,20 @@ import {
 } from '../config/systemAdmin';
 
 export {
-  DEFAULT_PRINCIPAL_ADMIN_EMAILS,
   PRIMARY_SYSTEM_ADMIN_EMAIL,
   getSeedPrincipalEmails,
   getSystemAdminEmails,
   isSeedPrincipalEmail,
   isSystemAdminEmail,
   normalizeEmail,
+  ensureFirebaseAuthReady,
 };
 
 export const KPI_COLLECTIONS = {
-  principals: 'kpi_principals',
-  staff: 'kpi_staff',
-  tasks: 'kpi_tasks',
-  notifications: 'kpi_notifications',
-  systemAdmins: 'system_admins',
   revokedAdmins: 'revoked_admins',
-  legacyAccounts: 'kpi_accounts',
-  legacyAssignments: 'kpi_assignments',
+  accounts: 'kpi_accounts',
+  assignments: 'kpi_assignments',
+  notifications: 'kpi_notifications',
 } as const;
 
 export interface KpiDiagnosticError {
@@ -108,12 +99,25 @@ export function subscribeLastKpiDiagnosticError(
   };
 }
 
+function mapOperationLabelVi(operation: string, path: string): string {
+  const cleanTable = (path || '').split('?')[0].split('/')[0] || 'Firestore';
+  const opLower = (operation || '').toLowerCase();
+  if (opLower.includes('delete')) return `xóa ${cleanTable}`;
+  if (opLower.includes('set') || opLower.includes('create') || opLower.includes('batch')) return `ghi ${cleanTable}`;
+  if (opLower.includes('update')) return `cập nhật ${cleanTable}`;
+  return `đọc ${cleanTable}`;
+}
+
+export function getAuthEmailDiagnosticLabel(): string {
+  return auth.currentUser?.email || '(chưa có phiên Firebase Auth)';
+}
+
 export function recordKpiDiagnosticError(
   path: string,
   operation: string,
   err: unknown
 ): KpiDiagnosticError {
-  const formatted = formatFirestoreSyncError(err);
+  const formatted = formatFirestoreSyncError(err, operation, path);
   const entry: KpiDiagnosticError = {
     path,
     operation,
@@ -133,11 +137,13 @@ export function clearKpiDiagnosticError(): void {
 }
 
 export const FIRESTORE_RULES_PUBLISH_WARNING =
-  'Firestore từ chối ghi/đọc (permission-denied). Dữ liệu CHƯA được lưu lên đám mây. Vui lòng bấm "Sao chép Firestore Rules chuẩn", mở trang Firestore Rules trên Firebase Console rồi nhấn Publish.';
+  'Firestore từ chối ghi/đọc (permission-denied). Dữ liệu CHƯA được lưu lên đám mây. Vui lòng nhấn "Sao chép Firestore Rules chuẩn", mở Firebase Firestore Rules và nhấn Publish.';
 
 export interface FormattedFirestoreError {
   code: string;
   message: string;
+  operationLabel?: string;
+  authEmailLabel?: string;
 }
 
 export function extractFirestoreErrorCode(err: unknown): string {
@@ -155,21 +161,38 @@ export function extractFirestoreErrorCode(err: unknown): string {
   return 'firestore-error';
 }
 
-export function formatFirestoreSyncError(err: unknown): FormattedFirestoreError {
+export function formatFirestoreSyncError(
+  err: unknown,
+  operation?: string,
+  path?: string
+): FormattedFirestoreError {
   const code = extractFirestoreErrorCode(err);
+  const authEmailLabel = getAuthEmailDiagnosticLabel();
+  const effectivePath = path || lastDiagnosticError?.path || 'kpi_accounts';
+  const effectiveOp = operation || lastDiagnosticError?.operation || 'get';
+  const operationLabel = mapOperationLabelVi(effectiveOp, effectivePath);
+
   if (code === 'permission-denied') {
-    return { code, message: FIRESTORE_RULES_PUBLISH_WARNING };
+    return {
+      code,
+      operationLabel,
+      authEmailLabel,
+      message: `Firestore từ chối (permission-denied) · Thao tác: ${operationLabel} · Email Firebase Auth: ${authEmailLabel}. Hãy nhấn "Sao chép Firestore Rules chuẩn" → "Mở Firebase Firestore Rules ↗" → Publish.`,
+    };
   }
   if (code === 'unauthenticated') {
     return {
       code,
-      message:
-        'Phiên đăng nhập Firebase Auth chưa sẵn sàng (unauthenticated). Vui lòng đăng xuất và đăng nhập lại bằng Google để đồng bộ đám mây.',
+      operationLabel,
+      authEmailLabel,
+      message: `Chưa có phiên xác thực Firebase Auth (unauthenticated) · Email Firebase Auth: ${authEmailLabel}. Vui lòng đăng xuất và đăng nhập lại bằng Google.`,
     };
   }
   if (code === 'unavailable') {
     return {
       code,
+      operationLabel,
+      authEmailLabel,
       message:
         'Không thể kết nối máy chủ Firestore (unavailable). Dữ liệu CHƯA được lưu lên đám mây — vui lòng kiểm tra mạng và thử lại.',
     };
@@ -177,12 +200,14 @@ export function formatFirestoreSyncError(err: unknown): FormattedFirestoreError 
   const rawMsg = err instanceof Error ? err.message : String(err || 'Lỗi không xác định');
   return {
     code,
-    message: `Lỗi đồng bộ Firestore (${code}): ${rawMsg}`,
+    operationLabel,
+    authEmailLabel,
+    message: `Lỗi đồng bộ Firestore (${code}) · Thao tác: ${operationLabel}: ${rawMsg}`,
   };
 }
 
-function throwFirestoreSyncError(err: unknown): never {
-  const formatted = formatFirestoreSyncError(err);
+function throwFirestoreSyncError(err: unknown, operation?: string, path?: string): never {
+  const formatted = formatFirestoreSyncError(err, operation, path);
   throw Object.assign(new Error(formatted.message), {
     code: formatted.code,
     cause: err,
@@ -199,7 +224,7 @@ function assertFirebaseAuthReady(user?: User | null): void {
   if (!user?.email || !auth.currentUser?.email) {
     throw Object.assign(
       new Error(
-        'Tài khoản chưa xác thực xong với Firebase Auth (unauthenticated). Vui lòng đăng nhập lại bằng Google để đồng bộ dữ liệu.'
+        `Chưa có phiên xác thực Firebase Auth (unauthenticated) · Email Firebase Auth: ${getAuthEmailDiagnosticLabel()}. Vui lòng đăng nhập lại bằng Google để đồng bộ dữ liệu.`
       ),
       { code: 'unauthenticated' }
     );
@@ -239,51 +264,22 @@ export function logKpiPermissionDiagnostic(
   }
 }
 
-const DEFAULT_BOOTSTRAP_ADMINS = [PRIMARY_SYSTEM_ADMIN_EMAIL];
-
 const LOCAL_KEYS = {
-  accounts: 'mywork_kpi_accounts_v1',
-  assignments: 'mywork_kpi_assignments_v1',
-  notifications: 'mywork_kpi_notifications_v1',
-  revokedAdmins: 'mywork_kpi_revoked_admins_v1',
+  accounts: 'mywork_kpi_accounts_v2',
+  assignments: 'mywork_kpi_assignments_v2',
+  notifications: 'mywork_kpi_notifications_v2',
 };
-
-const listeners = {
-  accounts: new Set<() => void>(),
-  assignments: new Set<() => void>(),
-  notifications: new Set<() => void>(),
-  revokedAdmins: new Set<() => void>(),
-};
-
-function notifyLocalListeners(channel: keyof typeof listeners) {
-  listeners[channel].forEach((fn) => fn());
-}
 
 export function isValidGmailAddress(email: string): boolean {
   return isValidEmailFormat(email);
 }
 
 /**
- * Resolve configured principal/owner admin emails from VITE_PRINCIPAL_ADMIN_EMAILS
- * combined with system admins.
- */
-export function getPrincipalAdminEmails(): string[] {
-  return Array.from(
-    new Set([...DEFAULT_BOOTSTRAP_ADMINS, ...getSystemAdminEmails(), ...getSeedPrincipalEmails()])
-  );
-}
-
-export function isPrincipalAdminEmail(email?: string | null): boolean {
-  const clean = normalizeEmail(email);
-  if (!clean) return false;
-  return getPrincipalAdminEmails().includes(clean);
-}
-
-/**
- * Resolve effective 3-tier role for UI gating with strict Anti-Demotion:
- * 1) ckhechag@gmail.com (and VITE_SYSTEM_ADMIN_EMAILS) -> ALWAYS system_admin
- * 2) giaitri849@gmail.com (and VITE_PRINCIPAL_ADMIN_EMAILS) -> NEVER demoted to 'user'
- * 3) Active principal/staff record -> admin | user
+ * Resolve effective 3-tier role strictly from email + Firestore record:
+ * 1) ckhechag@gmail.com -> ALWAYS system_admin (manages ONLY kpi_principals)
+ * 2) Active kpi_principals/{email} -> admin (Principal)
+ * 3) Active kpi_staff/{email} -> user (Staff)
+ * 4) Otherwise -> null (Guest)
  */
 export function resolveSystemRole(
   email?: string | null,
@@ -292,171 +288,10 @@ export function resolveSystemRole(
   const clean = normalizeEmail(email);
   if (!clean) return null;
   if (isSystemAdminEmail(clean)) return 'system_admin';
-  if (isSeedPrincipalEmail(clean)) return 'admin';
-  if (account) {
-    if (!isAccountActive(account)) return null;
+  if (account && isAccountActive(account)) {
     return account.role === 'admin' ? 'admin' : 'user';
   }
   return null;
-}
-
-export interface ResolvedUserRoleResult {
-  systemRole: SystemRole | null;
-  kpiRole: KpiRole | null;
-  account: KpiAccount | null;
-  revokedRecord: RevokedAccountRecord | null;
-  rulesWarning?: string;
-}
-
-/**
- * Strict 4-tier role resolution on Google login:
- * 1) system_admin (ALWAYS includes ckhechag@gmail.com, bypasses revoked_admins, auto-syncs owner profile)
- * 2) revoked_admins/{email} -> blocked immediately
- * 3) kpi_accounts/{email} role='admin' & isActive=true -> Principal Admin
- * 4) kpi_accounts/{email} role='user' & isActive=true -> also verifies tenantAdminEmail not revoked
- * 5) null -> unregistered
- */
-export async function resolveUserRole(user: User): Promise<ResolvedUserRoleResult> {
-  const cleanEmail = normalizeEmail(user.email);
-  if (!cleanEmail) {
-    return { systemRole: null, kpiRole: null, account: null, revokedRecord: null };
-  }
-
-  let rulesWarning: string | undefined;
-
-  // Priority 1: Locked System Admin (always ckhechag@gmail.com + VITE_SYSTEM_ADMIN_EMAILS)
-  if (isSystemAdminEmail(cleanEmail)) {
-    const now = Date.now();
-    const tasks: Promise<unknown>[] = [getKpiAccountByEmail(user, cleanEmail)];
-    if (canSyncKpiWithFirestore(user)) {
-      tasks.push(
-        setDoc(
-          doc(db, 'system_admins', cleanEmail),
-          sanitizeFirestoreData({
-            id: cleanEmail,
-            email: cleanEmail,
-            fullName: (user.name || 'Admin hệ thống').slice(0, 200),
-            role: 'system_admin',
-            ...(user.id && user.id !== 'guest' ? { userUid: user.id } : {}),
-            lastLoginAt: now,
-            updatedAt: now,
-          }),
-          { merge: true }
-        )
-      );
-    }
-
-    const results = await Promise.allSettled(tasks);
-    let existingOwner: KpiAccount | null = null;
-    if (results[0].status === 'fulfilled') {
-      existingOwner = results[0].value as KpiAccount | null;
-    } else if (isPermissionDeniedError(results[0].reason)) {
-      rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
-    }
-    if (results[1] && results[1].status === 'rejected' && isPermissionDeniedError(results[1].reason)) {
-      rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
-    }
-
-    if (existingOwner) {
-      void markKpiAccountActivated(user, existingOwner);
-    }
-
-    return {
-      systemRole: 'system_admin',
-      kpiRole: 'admin',
-      account: existingOwner,
-      revokedRecord: null,
-      rulesWarning,
-    };
-  }
-
-  // Priority 2, 3 & 4: Check revoked_admins and kpi_accounts IN PARALLEL (1 round-trip)
-  const [revokedRes, accountRes] = await Promise.allSettled([
-    checkIfEmailRevoked(user, cleanEmail),
-    getKpiAccountByEmail(user, cleanEmail),
-  ]);
-
-  if (revokedRes.status === 'fulfilled' && revokedRes.value) {
-    return { systemRole: null, kpiRole: null, account: null, revokedRecord: revokedRes.value };
-  }
-  if (revokedRes.status === 'rejected' && isPermissionDeniedError(revokedRes.reason)) {
-    rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
-  }
-
-  let accountDoc: KpiAccount | null = null;
-  if (accountRes.status === 'fulfilled') {
-    accountDoc = accountRes.value;
-  } else if (isPermissionDeniedError(accountRes.reason)) {
-    rulesWarning = FIRESTORE_RULES_PUBLISH_WARNING;
-  }
-
-  if (accountDoc) {
-    if (accountDoc.role === 'admin' && accountDoc.isActive) {
-      void markKpiAccountActivated(user, accountDoc);
-      return {
-        systemRole: 'admin',
-        kpiRole: 'admin',
-        account: accountDoc,
-        revokedRecord: null,
-        rulesWarning,
-      };
-    }
-
-    if (accountDoc.role === 'user' && accountDoc.isActive) {
-      const tenantEmail = normalizeEmail(accountDoc.tenantAdminEmail);
-      if (tenantEmail && tenantEmail !== cleanEmail) {
-        try {
-          const tenantRevoked = await checkIfEmailRevoked(user, tenantEmail);
-          if (tenantRevoked) {
-            return {
-              systemRole: null,
-              kpiRole: null,
-              account: null,
-              revokedRecord: tenantRevoked,
-              rulesWarning,
-            };
-          }
-        } catch {
-          // proceed safely if offline
-        }
-      }
-      void markKpiAccountActivated(user, accountDoc);
-      return {
-        systemRole: 'user',
-        kpiRole: 'user',
-        account: accountDoc,
-        revokedRecord: null,
-        rulesWarning,
-      };
-    }
-
-    return {
-      systemRole: null,
-      kpiRole: null,
-      account: accountDoc,
-      revokedRecord: null,
-      rulesWarning,
-    };
-  }
-
-  // Fallback for seed/configured Principal Admin emails (e.g. giaitri849@gmail.com)
-  if (isSeedPrincipalEmail(cleanEmail) || isPrincipalAdminEmail(cleanEmail)) {
-    return {
-      systemRole: 'admin',
-      kpiRole: 'admin',
-      account: accountDoc,
-      revokedRecord: null,
-      rulesWarning,
-    };
-  }
-
-  return {
-    systemRole: null,
-    kpiRole: null,
-    account: null,
-    revokedRecord: null,
-    rulesWarning,
-  };
 }
 
 export interface KpiUserCache {
@@ -470,7 +305,7 @@ export interface KpiUserCache {
 }
 
 function getKpiCacheKey(email: string): string {
-  return `kpi_cache_${normalizeEmail(email)}`;
+  return `kpi_cache_v2_${normalizeEmail(email)}`;
 }
 
 export function readKpiUserCache(email?: string | null): KpiUserCache | null {
@@ -491,7 +326,6 @@ export function writeKpiUserCache(email: string | null | undefined, patch: Parti
   if (!cleanEmail) return;
   try {
     const prev = readKpiUserCache(cleanEmail) || {};
-    // Strip heavy base64 dataUrl blobs before caching to keep localStorage fast & under quota
     const nextAssignments = patch.assignments
       ? patch.assignments.map((a) => ({
           ...a,
@@ -529,23 +363,18 @@ export function removeKpiUserCache(email?: string | null): void {
   }
 }
 
-/**
- * Immediately wipes local application caches for a revoked/deleted user session.
- */
-export function forceWipeLocalUserData(email?: string | null, uid?: string | null): void {
-  const cleanEmail = normalizeEmail(email);
+export function forceWipeLocalUserData(_email?: string | null, uid?: string | null): void {
   const cleanUid = (uid || '').trim();
   try {
     const keysToRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k) continue;
-      const shouldWipe =
+      if (
         k.startsWith('mywork_kpi_') ||
-        k.startsWith('kpi_') ||
-        (cleanUid && k.startsWith('v_assistant_') && k.includes(cleanUid)) ||
-        (!cleanUid && k.startsWith('v_assistant_'));
-      if (shouldWipe) {
+        k.startsWith('kpi_cache_') ||
+        (cleanUid && k.startsWith('v_assistant_') && k.includes(cleanUid))
+      ) {
         keysToRemove.push(k);
       }
     }
@@ -556,21 +385,9 @@ export function forceWipeLocalUserData(email?: string | null, uid?: string | nul
         // ignore
       }
     });
-    if (cleanEmail) {
-      const accounts = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-      if (accounts.length > 0) {
-        safeLocalSave(
-          LOCAL_KEYS.accounts,
-          accounts.filter((a) => normalizeEmail(a.email) !== cleanEmail && normalizeEmail(a.tenantAdminEmail) !== cleanEmail)
-        );
-      }
-    }
   } catch {
-    // ignore storage access errors
+    // ignore
   }
-  notifyLocalListeners('accounts');
-  notifyLocalListeners('assignments');
-  notifyLocalListeners('notifications');
 }
 
 export function canSyncKpiWithFirestore(user?: User | null): boolean {
@@ -623,6 +440,15 @@ export const STATUS_LABELS: Record<KpiAssignmentStatus, string> = {
   approved: 'Đã chấp nhận',
 };
 
+export function normalizeTaskStatusToUi(raw?: unknown): KpiAssignmentStatus {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'in_progress' || s === 'accepted') return 'accepted';
+  if (s === 'submitted') return 'submitted';
+  if (s === 'rejected') return 'rejected';
+  if (s === 'approved') return 'approved';
+  return 'assigned';
+}
+
 export function getKpiClassification(score: number): KpiClassification {
   if (score >= 90) {
     return {
@@ -668,10 +494,6 @@ export function getKpiClassification(score: number): KpiClassification {
   };
 }
 
-/**
- * Compute day delta between report date and due date.
- * Positive means late (number of days past due), <= 0 means on time.
- */
 export function computeLateDays(assignment: Pick<KpiAssignment, 'dueDate' | 'latestReport'>): number {
   const due = parseDateFlexible(assignment.dueDate);
   if (!due) return 0;
@@ -687,10 +509,6 @@ export function computeLateDays(assignment: Pick<KpiAssignment, 'dueDate' | 'lat
   return Math.max(0, Math.round((subMid - dueMid) / (1000 * 60 * 60 * 24)));
 }
 
-/**
- * Auto-suggest KPI score (0..100) for Admin review:
- * Start at 100, subtract 5 pts/late day (cap 40) and 5 pts/rejection cycle (cap 20).
- */
 export function suggestKpiScore(assignment: KpiAssignment): number {
   const lateDays = computeLateDays(assignment);
   const latePenalty = Math.min(40, lateDays * 5);
@@ -742,12 +560,13 @@ export function computePeriodStats(assignments: KpiAssignment[]): KpiPeriodStats
       const score =
         typeof a.latestReview?.kpiScore === 'number'
           ? a.latestReview.kpiScore
+          : typeof a.kpiScore === 'number'
+          ? a.kpiScore
           : suggestKpiScore(a);
       weightedSum += score * weight;
       weightTotal += weight;
     }
 
-    // Count overdue unapproved tasks in late metric if past due date
     if (a.status !== 'approved') {
       const due = parseDateFlexible(a.dueDate);
       if (due) {
@@ -815,8 +634,8 @@ export function computeSchoolRanking(
   });
 }
 
-const MAX_INLINE_DATAURL_CHARS = 630_000; // ~450 KB raw file in base64 dataUrl
-const MAX_FIRESTORE_DOC_BYTES = 900_000;  // Safe margin under Firestore 1 MiB document limit
+const MAX_INLINE_DATAURL_CHARS = 630_000;
+const MAX_FIRESTORE_DOC_BYTES = 900_000;
 
 function stripLargeDataUrls(attachments: KpiAttachment[]): KpiAttachment[] {
   return (attachments || []).slice(0, 20).map((att) => {
@@ -855,6 +674,7 @@ function sanitizeReport(report?: KpiProgressReport): KpiProgressReport | undefin
     reportTitle: report.reportTitle ? String(report.reportTitle).slice(0, 512) : undefined,
     progressPercent: Math.max(0, Math.min(100, Math.round(Number(report.progressPercent) || 0))),
     reportContent: String(report.reportContent || '').slice(0, 8000),
+    reportNote: report.reportNote ? String(report.reportNote).slice(0, 4000) : undefined,
     actualStartDate: report.actualStartDate ? String(report.actualStartDate).slice(0, 32) : undefined,
     reportDate: String(report.reportDate || '').slice(0, 32),
     reportLinkUrl: report.reportLinkUrl ? (ensureHttpUrl(report.reportLinkUrl) || '').slice(0, 2048) : undefined,
@@ -879,283 +699,114 @@ function sanitizeReview(review?: KpiReviewDecision): KpiReviewDecision | undefin
   };
 }
 
-function mergeLocalAttachmentDataUrls(
-  remote: KpiAssignment[],
-  local: KpiAssignment[]
-): KpiAssignment[] {
-  const localMap = new Map(local.map((item) => [item.id, item]));
-  return remote.map((r) => {
-    const l = localMap.get(r.id);
-    if (!l) return r;
-    const mergeArr = (remAtts: KpiAttachment[], locAtts?: KpiAttachment[]) =>
-      remAtts.map((att) => {
-        if (!att.dataUrl && att.id.startsWith('local_')) {
-          const found = locAtts?.find((x) => x.id === att.id);
-          return found || att;
-        }
-        return att;
-      });
-    return {
-      ...r,
-      attachments: mergeArr(r.attachments || [], l.attachments),
-      latestReport: r.latestReport
-        ? {
-            ...r.latestReport,
-            attachments: mergeArr(r.latestReport.attachments || [], l.latestReport?.attachments),
-          }
-        : undefined,
-    };
-  });
-}
-
-// ==================== ACCOUNTS ====================
-
-export async function getKpiAccountByEmail(
-  user: User,
-  email: string
-): Promise<KpiAccount | null> {
-  const cleanEmail = normalizeEmail(email);
-  if (!isValidGmailAddress(cleanEmail)) return null;
-
-  if (canSyncKpiWithFirestore(user)) {
-    try {
-      const principalSnap = await getDoc(doc(db, KPI_COLLECTIONS.principals, cleanEmail));
-      if (principalSnap.exists()) {
-        const acc = mapPrincipalDocToAccount(principalSnap.id, principalSnap.data() as Record<string, unknown>);
-        const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-        safeLocalSave(LOCAL_KEYS.accounts, [acc, ...local.filter((x) => normalizeEmail(x.email) !== cleanEmail)]);
-        return acc;
-      }
-      const staffSnap = await getDoc(doc(db, KPI_COLLECTIONS.staff, cleanEmail));
-      if (staffSnap.exists()) {
-        const acc = mapStaffDocToAccount(staffSnap.id, staffSnap.data() as Record<string, unknown>);
-        const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-        safeLocalSave(LOCAL_KEYS.accounts, [acc, ...local.filter((x) => normalizeEmail(x.email) !== cleanEmail)]);
-        return acc;
-      }
-      // Legacy read-only fallback
-      const legacySnap = await getDoc(doc(db, KPI_COLLECTIONS.legacyAccounts, cleanEmail));
-      if (legacySnap.exists()) {
-        const acc = normalizeKpiAccountRecord(legacySnap.id, legacySnap.data() as Partial<KpiAccount>);
-        const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-        safeLocalSave(LOCAL_KEYS.accounts, [acc, ...local.filter((x) => normalizeEmail(x.email) !== cleanEmail)]);
-        return acc;
-      }
-      return null;
-    } catch (err) {
-      recordKpiDiagnosticError(`${KPI_COLLECTIONS.principals}/${cleanEmail}`, 'get', err);
-      console.warn('Không thể đọc thông tin quyền KPI từ Firestore:', err);
-    }
+function toTimestampMs(val: unknown, fallback = Date.now()): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (val && typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
   }
-
-  const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  return local.find((a) => normalizeEmail(a.email) === cleanEmail) || null;
+  if (typeof val === 'string') {
+    const t = Date.parse(val);
+    if (!Number.isNaN(t)) return t;
+  }
+  return fallback;
 }
 
+// ==================== MAPPERS ====================
 
-
-function normalizeKpiAccountRecord(rawId: string, rawData: Partial<KpiAccount>): KpiAccount {
-  const normalizedEmail = normalizeEmail(rawData.email || rawId);
+export function mapKpiAccountDoc(rawId: string, rawData: Record<string, unknown>): KpiAccount {
+  const cleanEmail = normalizeEmail(String(rawData.email || rawId));
   const role: KpiRole = rawData.role === 'admin' ? 'admin' : 'user';
   const isActive =
     typeof rawData.isActive === 'boolean'
       ? rawData.isActive
-      : rawData.status !== 'inactive';
-  return {
-    ...(rawData as KpiAccount),
-    id: rawId,
-    email: normalizedEmail,
-    fullName: (rawData.fullName || normalizedEmail || 'Nhân sự').toString().trim(),
-    role,
-    isActive,
-    status: isActive ? 'active' : 'inactive',
-    tenantAdminEmail: rawData.tenantAdminEmail ? normalizeEmail(rawData.tenantAdminEmail) : undefined,
-    createdByEmail: rawData.createdByEmail ? normalizeEmail(rawData.createdByEmail) : '',
-  };
-}
-
-/**
- * Fallback lookup strictly scoped to the signed-in user's own email (`where('email', '==', cleanEmail)`)
- * to catch legacy documents whose Firestore document ID is not equal to the lowercase email.
- */
-export async function lookupMyKpiAccountFallback(
-  user: User,
-  email?: string
-): Promise<{
-  account: KpiAccount | null;
-  matchedDocId?: string;
-  isLegacyDocId?: boolean;
-  errorCode?: string;
-  errorMessage?: string;
-}> {
-  const cleanEmail = normalizeEmail(email || user.email);
-  if (!isValidGmailAddress(cleanEmail)) {
-    return { account: null };
-  }
-  assertFirebaseAuthReady(user);
-  try {
-    const qStaff = query(
-      collection(db, KPI_COLLECTIONS.staff),
-      where('email', '==', cleanEmail),
-      limit(10)
-    );
-    const snap = await getDocsFromServer(qStaff);
-    const candidates: Array<{ rawId: string; acc: KpiAccount }> = [];
-    snap.forEach((d) => {
-      const mapped = mapStaffDocToAccount(d.id, d.data() as Record<string, unknown>);
-      candidates.push({ rawId: d.id, acc: mapped });
-    });
-
-    // Legacy read-only fallback if unified kpi_staff has no matching doc yet
-    if (candidates.length === 0) {
-      try {
-        const qLegacy = query(
-          collection(db, KPI_COLLECTIONS.legacyAccounts),
-          where('email', '==', cleanEmail),
-          limit(10)
-        );
-        const legacySnap = await getDocsFromServer(qLegacy);
-        legacySnap.forEach((d) => {
-          const normalized = normalizeKpiAccountRecord(d.id, d.data() as Partial<KpiAccount>);
-          candidates.push({ rawId: d.id, acc: normalized });
-        });
-      } catch (legacyErr) {
-        logKpiPermissionDiagnostic('legacy-fallback-query-skipped', {
-          path: `${KPI_COLLECTIONS.legacyAccounts}?email==${cleanEmail}`,
-          code: extractFirestoreErrorCode(legacyErr),
-        });
-      }
-    }
-
-    if (candidates.length === 0) {
-      logKpiPermissionDiagnostic('fallback-query-empty', {
-        path: `${KPI_COLLECTIONS.staff}?email==${cleanEmail}`,
-        operation: 'list(server)',
-      });
-      return { account: null };
-    }
-
-    // Prefer canonical doc ID == cleanEmail, otherwise active record
-    candidates.sort((a, b) => {
-      const aCanon = a.rawId === cleanEmail ? 1 : 0;
-      const bCanon = b.rawId === cleanEmail ? 1 : 0;
-      if (aCanon !== bCanon) return bCanon - aCanon;
-      const aAct = isAccountActive(a.acc) ? 1 : 0;
-      const bAct = isAccountActive(b.acc) ? 1 : 0;
-      if (aAct !== bAct) return bAct - aAct;
-      return (b.acc.updatedAt || 0) - (a.acc.updatedAt || 0);
-    });
-    const best = candidates[0];
-    const isLegacyDocId = best.rawId !== cleanEmail;
-    if (isLegacyDocId) {
-      logKpiPermissionDiagnostic(
-        'legacy-doc-id-detected',
-        {
-          email: cleanEmail,
-          matchedDocId: best.rawId,
-          role: best.acc.role,
-          isActive: best.acc.isActive,
-          tenantAdminEmail: best.acc.tenantAdminEmail || null,
-          hint: 'Nhấn Lưu lại nhân sự này trên màn hình Admin để chuẩn hóa Document ID thành email chữ thường.',
-        },
-        'warn'
-      );
-    }
-    return {
-      account: best.acc,
-      matchedDocId: best.rawId,
-      isLegacyDocId,
-    };
-  } catch (err) {
-    const diag = recordKpiDiagnosticError(
-      `${KPI_COLLECTIONS.staff}?email==${cleanEmail}`,
-      'list(server)',
-      err
-    );
-    return {
-      account: null,
-      errorCode: diag.code,
-      errorMessage: formatFirestoreSyncError(err).message,
-    };
-  }
-}
-
-function mapPrincipalDocToAccount(rawId: string, rawData: Record<string, unknown>): KpiAccount {
-  const cleanEmail = normalizeEmail(String(rawData.email || rawId));
-  const active =
-    typeof rawData.active === 'boolean'
+      : typeof rawData.active === 'boolean'
       ? rawData.active
-      : typeof rawData.isActive === 'boolean'
-      ? rawData.isActive
-      : rawData.status !== 'inactive';
+      : rawData.status === 'active'
+      ? true
+      : rawData.status === 'inactive'
+      ? false
+      : true;
+  const tenantAdminEmail = normalizeEmail(
+    String(
+      rawData.tenantAdminEmail ||
+        rawData.adminEmail ||
+        rawData.principalEmail ||
+        (role === 'admin' ? cleanEmail : '')
+    )
+  );
   const now = Date.now();
   return {
     id: cleanEmail,
     email: cleanEmail,
-    fullName: String(rawData.name || rawData.fullName || cleanEmail).trim(),
-    position: rawData.position ? String(rawData.position) : 'Hiệu trưởng',
-    department: rawData.department ? String(rawData.department) : undefined,
+    fullName: String(rawData.fullName || rawData.name || cleanEmail).trim(),
+    position: rawData.position ? String(rawData.position) : role === 'admin' ? 'Hiệu trưởng' : undefined,
+    department: rawData.department
+      ? String(rawData.department)
+      : rawData.schoolName
+      ? String(rawData.schoolName)
+      : undefined,
     schoolName: rawData.schoolName ? String(rawData.schoolName) : undefined,
     phone: rawData.phone ? String(rawData.phone) : undefined,
-    role: 'admin',
-    isActive: active,
-    status: active ? 'active' : 'inactive',
-    tenantAdminEmail: cleanEmail,
-    userUid: rawData.uid ? String(rawData.uid) : rawData.userUid ? String(rawData.userUid) : undefined,
-    createdByEmail: normalizeEmail(String(rawData.createdByEmail || PRIMARY_SYSTEM_ADMIN_EMAIL)),
+    role,
+    isActive,
+    status: isActive ? 'active' : 'inactive',
+    adminEmail: tenantAdminEmail || undefined,
+    adminName: rawData.adminName ? String(rawData.adminName) : undefined,
+    tenantAdminEmail: tenantAdminEmail || undefined,
+    userUid: rawData.userUid ? String(rawData.userUid) : rawData.uid ? String(rawData.uid) : undefined,
+    displayName: rawData.displayName ? String(rawData.displayName) : undefined,
+    photoURL: rawData.photoURL ? String(rawData.photoURL) : undefined,
+    createdByEmail: normalizeEmail(
+      String(rawData.createdByEmail || rawData.createdBy || PRIMARY_SYSTEM_ADMIN_EMAIL)
+    ),
     activatedAt: typeof rawData.activatedAt === 'number' ? rawData.activatedAt : undefined,
     lastLoginAt: typeof rawData.lastLoginAt === 'number' ? rawData.lastLoginAt : undefined,
-    createdAt: typeof rawData.createdAt === 'number' ? rawData.createdAt : now,
-    updatedAt: typeof rawData.updatedAt === 'number' ? rawData.updatedAt : now,
+    createdAt: toTimestampMs(rawData.createdAt, now),
+    updatedAt: toTimestampMs(rawData.updatedAt, now),
   };
 }
 
-function mapStaffDocToAccount(rawId: string, rawData: Record<string, unknown>): KpiAccount {
-  const cleanEmail = normalizeEmail(String(rawData.email || rawId));
-  const active =
-    typeof rawData.active === 'boolean'
-      ? rawData.active
-      : typeof rawData.isActive === 'boolean'
-      ? rawData.isActive
-      : rawData.status !== 'inactive';
-  const principalEmail = normalizeEmail(
-    String(rawData.principalEmail || rawData.tenantAdminEmail || rawData.createdByEmail || '')
-  );
+export function mapPrincipalDocToAccount(rawId: string, rawData: Record<string, unknown>): KpiAccount {
+  return mapKpiAccountDoc(rawId, { ...rawData, role: 'admin' });
+}
+
+export function mapStaffDocToAccount(rawId: string, rawData: Record<string, unknown>): KpiAccount {
+  return mapKpiAccountDoc(rawId, { ...rawData, role: rawData.role || 'user' });
+}
+
+export function mapTaskDocToAssignment(rawId: string, rawData: Record<string, unknown>): KpiAssignment {
   const now = Date.now();
-  return {
-    id: rawId === cleanEmail ? cleanEmail : rawId,
-    email: cleanEmail,
-    fullName: String(rawData.name || rawData.fullName || cleanEmail).trim(),
-    position: rawData.position ? String(rawData.position) : undefined,
-    department: rawData.department ? String(rawData.department) : undefined,
-    schoolName: rawData.schoolName ? String(rawData.schoolName) : undefined,
-    phone: rawData.phone ? String(rawData.phone) : undefined,
-    role: 'user',
-    isActive: active,
-    status: active ? 'active' : 'inactive',
-    tenantAdminEmail: principalEmail || undefined,
-    userUid: rawData.uid ? String(rawData.uid) : rawData.userUid ? String(rawData.userUid) : undefined,
-    createdByEmail: normalizeEmail(String(rawData.createdByEmail || principalEmail || PRIMARY_SYSTEM_ADMIN_EMAIL)),
-    activatedAt: typeof rawData.activatedAt === 'number' ? rawData.activatedAt : undefined,
-    lastLoginAt: typeof rawData.lastLoginAt === 'number' ? rawData.lastLoginAt : undefined,
-    createdAt: typeof rawData.createdAt === 'number' ? rawData.createdAt : now,
-    updatedAt: typeof rawData.updatedAt === 'number' ? rawData.updatedAt : now,
-  };
-}
-
-function mapTaskDocToAssignment(rawId: string, rawData: Record<string, unknown>): KpiAssignment {
   const assigneeEmail = normalizeEmail(String(rawData.assigneeEmail || ''));
-  const assignerEmail = normalizeEmail(
-    String(rawData.assignerEmail || rawData.adminEmail || rawData.tenantAdminEmail || '')
-  );
-  const now = Date.now();
-  const reportsArr = Array.isArray(rawData.reports) ? rawData.reports : undefined;
+  const adminEmail = normalizeEmail(String(rawData.adminEmail || ''));
+  const status = normalizeTaskStatusToUi(rawData.status);
+  const reportsArr = Array.isArray(rawData.reports) ? (rawData.reports as KpiProgressReport[]) : [];
+  const lastReportFromArr = reportsArr.length > 0 ? reportsArr[reportsArr.length - 1] : undefined;
+
+  const fallbackLatestReport: KpiProgressReport | undefined =
+    rawData.reportContent || rawData.reportSubmittedAt || Array.isArray(rawData.reportAttachments)
+      ? {
+          progressPercent: 100,
+          reportContent: String(rawData.reportContent || ''),
+          reportNote: rawData.reportNote ? String(rawData.reportNote) : undefined,
+          reportDate: rawData.reportSubmittedAt
+            ? new Date(toTimestampMs(rawData.reportSubmittedAt)).toISOString().slice(0, 10)
+            : new Date(now).toISOString().slice(0, 10),
+          attachments: Array.isArray(rawData.reportAttachments)
+            ? (rawData.reportAttachments as KpiAttachment[])
+            : [],
+          submittedAt: toTimestampMs(rawData.reportSubmittedAt, now),
+        }
+      : undefined;
+
   const latestReport =
     (rawData.latestReport as KpiProgressReport | undefined) ||
-    (reportsArr && reportsArr.length > 0
-      ? (reportsArr[reportsArr.length - 1] as KpiProgressReport)
-      : undefined);
+    lastReportFromArr ||
+    fallbackLatestReport;
+
   const rawReview = rawData.latestReview as KpiReviewDecision | undefined;
+  const rejectedReason = rawData.rejectedReason
+    ? String(rawData.rejectedReason)
+    : rawReview?.rejectionReason;
   const kpiScore =
     typeof rawData.kpiScore === 'number'
       ? rawData.kpiScore
@@ -1163,126 +814,414 @@ function mapTaskDocToAssignment(rawId: string, rawData: Record<string, unknown>)
       ? rawReview.kpiScore
       : undefined;
 
+  const latestReview: KpiReviewDecision | undefined =
+    rawReview || status === 'rejected' || status === 'approved'
+      ? {
+          decision: status === 'rejected' ? 'rejected' : rawReview?.decision || 'approved',
+          rejectionReason: rejectedReason,
+          adminNote: rawReview?.adminNote,
+          kpiScore,
+          reviewedByEmail: rawReview?.reviewedByEmail || String(rawData.rejectedBy || adminEmail),
+          reviewedByName: rawReview?.reviewedByName || String(rawData.adminName || 'Hiệu trưởng'),
+          reviewedAt: toTimestampMs(rawData.rejectedAt || rawData.approvedAt || rawReview?.reviewedAt, now),
+        }
+      : undefined;
+
+  const dueDate = String(rawData.dueDate || '');
+  const period = extractPeriodFromDate(dueDate);
+
   return {
     ...(rawData as unknown as KpiAssignment),
     id: String(rawData.id || rawId),
+    adminEmail,
+    adminName: String(rawData.adminName || 'Hiệu trưởng'),
+    tenantAdminEmail: adminEmail || undefined,
     assigneeEmail,
-    adminEmail: assignerEmail,
-    tenantAdminEmail: normalizeEmail(String(rawData.tenantAdminEmail || assignerEmail)) || undefined,
-    latestReport,
-    latestReview:
-      rawReview || typeof kpiScore === 'number'
-        ? {
-            decision: rawReview?.decision || 'approved',
-            kpiScore,
-            rejectionReason: rawReview?.rejectionReason,
-            adminNote: rawReview?.adminNote,
-            reviewedByEmail: rawReview?.reviewedByEmail || assignerEmail,
-            reviewedByName: rawReview?.reviewedByName || String(rawData.adminName || 'Hiệu trưởng'),
-            reviewedAt: rawReview?.reviewedAt || now,
-          }
-        : undefined,
+    assigneeName: String(rawData.assigneeName || assigneeEmail),
+    title: String(rawData.title || ''),
+    description: String(rawData.description || ''),
+    priority: (rawData.priority === 'high' || rawData.priority === 'low' ? rawData.priority : 'medium') as KpiPriority,
+    startDate: String(rawData.startDate || dueDate),
+    dueDate,
+    status,
     attachments: Array.isArray(rawData.attachments) ? (rawData.attachments as KpiAttachment[]) : [],
+    latestReport,
+    latestReview,
+    reports: reportsArr,
+    rejectedReason,
+    kpiScore,
     history: Array.isArray(rawData.history) ? (rawData.history as KpiHistoryLog[]) : [],
-    rejectionCount: typeof rawData.rejectionCount === 'number' ? rawData.rejectionCount : 0,
-    createdAt: typeof rawData.createdAt === 'number' ? rawData.createdAt : now,
-    updatedAt: typeof rawData.updatedAt === 'number' ? rawData.updatedAt : now,
+    rejectionCount: typeof rawData.rejectionCount === 'number' ? rawData.rejectionCount : status === 'rejected' ? 1 : 0,
+    periodMonth: typeof rawData.periodMonth === 'number' ? rawData.periodMonth : period.periodMonth,
+    periodQuarter:
+      rawData.periodQuarter === 1 || rawData.periodQuarter === 2 || rawData.periodQuarter === 3 || rawData.periodQuarter === 4
+        ? rawData.periodQuarter
+        : period.periodQuarter,
+    periodYear: typeof rawData.periodYear === 'number' ? rawData.periodYear : period.periodYear,
+    createdAt: toTimestampMs(rawData.createdAt, now),
+    updatedAt: toTimestampMs(rawData.updatedAt, now),
   };
 }
 
-function buildPrincipalFirestorePayload(account: KpiAccount, extraUid?: string) {
-  const cleanEmail = normalizeEmail(account.email);
-  const active = isAccountActive(account);
-  return sanitizeFirestoreData({
-    id: cleanEmail,
-    email: cleanEmail,
-    name: account.fullName.trim().slice(0, 200),
-    fullName: account.fullName.trim().slice(0, 200),
-    schoolName: (account.schoolName || account.department || 'Trường học').trim().slice(0, 200),
-    position: (account.position || 'Hiệu trưởng').trim().slice(0, 120),
-    department: account.department?.trim().slice(0, 160) || undefined,
-    phone: account.phone?.trim().slice(0, 32) || undefined,
-    role: 'admin',
-    active,
-    isActive: active,
-    status: active ? 'active' : 'inactive',
-    uid: extraUid || account.userUid || undefined,
-    userUid: extraUid || account.userUid || undefined,
-    createdByEmail: normalizeEmail(account.createdByEmail || PRIMARY_SYSTEM_ADMIN_EMAIL),
-    activatedAt: account.activatedAt,
-    lastLoginAt: account.lastLoginAt,
-    createdAt: account.createdAt || Date.now(),
-    updatedAt: Date.now(),
-  });
+export function mapNotificationDoc(rawId: string, rawData: Record<string, unknown>): KpiNotification {
+  const now = Date.now();
+  const type = String(rawData.type || 'TASK_ASSIGNED') as KpiNotificationType;
+  const taskId = String(rawData.taskId || rawData.assignmentId || '');
+  const taskTitle = String(rawData.taskTitle || rawData.assignmentTitle || '');
+  const reason = rawData.reason
+    ? String(rawData.reason)
+    : rawData.rejectionReason
+    ? String(rawData.rejectionReason)
+    : undefined;
+  const adminEmail = normalizeEmail(String(rawData.adminEmail || rawData.tenantAdminEmail || ''));
+  const userEmail = normalizeEmail(String(rawData.userEmail || ''));
+  const recipientEmail = normalizeEmail(String(rawData.recipientEmail || ''));
+  const senderEmail = normalizeEmail(String(rawData.senderEmail || ''));
+  const senderName = String(rawData.senderName || 'MY WORK');
+
+  const isRejected = type === 'TASK_REJECTED' || type === 'admin_rejected';
+  const defaultMsg = isRejected
+    ? `Báo cáo công việc "${taskTitle}" bị từ chối.${reason ? ` Lý do: ${reason}` : ''}`
+    : type === 'REPORT_SUBMITTED' || type === 'user_submitted'
+    ? `Cán bộ ${senderName} vừa nộp báo cáo công việc "${taskTitle}".`
+    : type === 'TASK_APPROVED' || type === 'admin_approved'
+    ? `Hiệu trưởng đã chấp nhận kết quả công việc "${taskTitle}".`
+    : `Hiệu trưởng ${senderName} vừa giao công việc mới: "${taskTitle}".`;
+
+  return {
+    id: String(rawData.id || rawId),
+    type,
+    adminEmail,
+    userEmail,
+    senderEmail,
+    senderName,
+    recipientEmail,
+    taskId,
+    taskTitle,
+    reason,
+    assignmentId: taskId,
+    assignmentTitle: taskTitle,
+    tenantAdminEmail: adminEmail || undefined,
+    batchId: rawData.batchId ? String(rawData.batchId) : undefined,
+    message: String(rawData.message || defaultMsg),
+    priority:
+      rawData.priority === 'high' || rawData.priority === 'medium' || rawData.priority === 'low'
+        ? rawData.priority
+        : undefined,
+    dueDate: rawData.dueDate ? String(rawData.dueDate) : undefined,
+    attachmentCount: typeof rawData.attachmentCount === 'number' ? rawData.attachmentCount : undefined,
+    rejectionReason: reason,
+    kpiScore: typeof rawData.kpiScore === 'number' ? rawData.kpiScore : undefined,
+    isRead: rawData.isRead === true,
+    popupDismissed: rawData.popupDismissed === true,
+    readAt: rawData.readAt ?? null,
+    createdAt: toTimestampMs(rawData.createdAt, now),
+  };
 }
 
-function buildStaffFirestorePayload(account: KpiAccount, principalEmail: string, extraUid?: string) {
-  const cleanEmail = normalizeEmail(account.email);
-  const cleanPrincipal = normalizeEmail(principalEmail || account.tenantAdminEmail || PRIMARY_SYSTEM_ADMIN_EMAIL);
-  const active = isAccountActive(account);
-  return sanitizeFirestoreData({
-    id: cleanEmail,
-    email: cleanEmail,
-    name: (account.fullName || cleanEmail).trim().slice(0, 200),
-    fullName: (account.fullName || cleanEmail).trim().slice(0, 200),
-    role: 'staff',
-    principalEmail: cleanPrincipal,
-    tenantAdminEmail: cleanPrincipal,
-    position: account.position?.trim().slice(0, 120) || undefined,
-    department: account.department?.trim().slice(0, 160) || undefined,
-    schoolName: account.schoolName?.trim().slice(0, 200) || undefined,
-    phone: account.phone?.trim().slice(0, 32) || undefined,
-    active,
-    isActive: active,
+// ==================== SYSTEM ADMIN: PRINCIPALS CRUD (kpi_principals ONLY) ====================
+
+export function toAdminManagedAccount(acc: KpiAccount): AdminManagedAccount {
+  const active = isAccountActive(acc);
+  return {
+    id: acc.id,
+    email: acc.email,
+    fullName: acc.fullName,
+    schoolName: acc.schoolName || acc.department || 'Chưa cập nhật đơn vị',
+    phone: acc.phone,
+    position: acc.position || 'Hiệu trưởng',
+    department: acc.department,
+    role: 'admin',
     status: active ? 'active' : 'inactive',
-    uid: extraUid || account.userUid || undefined,
-    userUid: extraUid || account.userUid || undefined,
-    createdByEmail: normalizeEmail(account.createdByEmail || cleanPrincipal),
-    activatedAt: account.activatedAt,
-    lastLoginAt: account.lastLoginAt,
-    createdAt: account.createdAt || Date.now(),
-    updatedAt: Date.now(),
-  });
+    active,
+    userUid: acc.userUid,
+    createdBySystemAdmin: acc.createdByEmail || PRIMARY_SYSTEM_ADMIN_EMAIL,
+    createdAt: acc.createdAt,
+    updatedAt: acc.updatedAt,
+    lastLoginAt: acc.lastLoginAt,
+  };
 }
 
 /**
- * Automatically ensures seed Principal record (e.g. giaitri849@gmail.com) exists on Firestore
- * so all rules and admin listings stay synchronized without manual DB setup.
+ * System Admin (ckhechag@gmail.com) lists collection(db, 'kpi_accounts')
+ * and shows all Principal Admin accounts (excluding ckhechag@gmail.com itself).
  */
-export async function seedPrincipalRecordIfNeeded(user: User): Promise<KpiAccount | null> {
-  const cleanEmail = normalizeEmail(user.email);
-  if (!isSeedPrincipalEmail(cleanEmail) || !canSyncKpiWithFirestore(user)) return null;
+export function subscribePrincipals(
+  sysAdmin: User,
+  onData: (principals: KpiAccount[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!isSystemAdminEmail(sysAdmin.email) || !canSyncKpiWithFirestore(sysAdmin)) {
+    onData([]);
+    return () => {};
+  }
+  return onSnapshot(
+    query(collection(db, KPI_COLLECTIONS.accounts)),
+    (snap) => {
+      const list: KpiAccount[] = [];
+      snap.forEach((d) => {
+        const cleanId = normalizeEmail(d.id);
+        if (cleanId === PRIMARY_SYSTEM_ADMIN_EMAIL) return;
+        const mapped = mapKpiAccountDoc(d.id, d.data() as Record<string, unknown>);
+        if (mapped.role === 'admin') {
+          list.push(mapped);
+        }
+      });
+      list.sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi'));
+      onData(list);
+    },
+    (err) => {
+      recordKpiDiagnosticError(KPI_COLLECTIONS.accounts, 'list(snapshot)', err);
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Self-heals legacy Admin docs in kpi_accounts missing required fields
+ * (id, email, role, isActive, status, tenantAdminEmail, createdByEmail).
+ */
+export async function selfHealAdminAccounts(
+  sysAdmin: User
+): Promise<{ healedCount: number; healedEmails: string[] }> {
+  if (!isSystemAdminEmail(sysAdmin.email)) {
+    throw new Error('Chỉ Admin hệ thống (ckhechag@gmail.com) mới được chuẩn hóa tài khoản.');
+  }
+  assertFirebaseAuthReady(sysAdmin);
+
+  const healedEmails: string[] = [];
+  try {
+    const snap = await getDocsFromServer(collection(db, KPI_COLLECTIONS.accounts));
+    const now = Date.now();
+    const writes: Array<{ ref: DocumentReference; data: Record<string, unknown>; email: string }> = [];
+
+    snap.forEach((d) => {
+      const raw = (d.data() || {}) as Record<string, unknown>;
+      const cleanEmail = normalizeEmail(String(raw.email || d.id));
+      if (!isValidGmailAddress(cleanEmail) || cleanEmail === PRIMARY_SYSTEM_ADMIN_EMAIL) return;
+      if (raw.role !== 'admin') return;
+
+      const expectedActive =
+        typeof raw.isActive === 'boolean'
+          ? raw.isActive
+          : typeof raw.active === 'boolean'
+          ? raw.active
+          : raw.status !== 'inactive';
+      const expectedStatus = expectedActive ? 'active' : 'inactive';
+
+      const needsHeal =
+        raw.id !== cleanEmail ||
+        raw.email !== cleanEmail ||
+        raw.tenantAdminEmail !== cleanEmail ||
+        typeof raw.isActive !== 'boolean' ||
+        raw.status !== expectedStatus ||
+        !raw.createdByEmail;
+
+      if (needsHeal) {
+        writes.push({
+          email: cleanEmail,
+          ref: doc(db, KPI_COLLECTIONS.accounts, cleanEmail),
+          data: sanitizeFirestoreData({
+            id: cleanEmail,
+            email: cleanEmail,
+            role: 'admin',
+            isActive: expectedActive,
+            status: expectedStatus,
+            tenantAdminEmail: cleanEmail,
+            createdByEmail: PRIMARY_SYSTEM_ADMIN_EMAIL,
+            fullName: String(raw.fullName || raw.name || cleanEmail).trim(),
+            updatedAt: now,
+          }),
+        });
+      }
+    });
+
+    for (const item of writes) {
+      await setDoc(item.ref, item.data, { merge: true });
+      healedEmails.push(item.email);
+    }
+    if (healedEmails.length > 0) {
+      clearKpiDiagnosticError();
+    }
+  } catch (err) {
+    recordKpiDiagnosticError(KPI_COLLECTIONS.accounts, 'set(selfHeal)', err);
+    throwFirestoreSyncError(err, 'set(selfHeal)', KPI_COLLECTIONS.accounts);
+  }
+
+  return { healedCount: healedEmails.length, healedEmails };
+}
+
+export async function createOrUpdateAdminBySystemAdmin(
+  sysAdmin: User,
+  input: {
+    email: string;
+    fullName: string;
+    schoolName: string;
+    phone?: string;
+    position?: string;
+    department?: string;
+    active?: boolean;
+  },
+  isNew: boolean
+): Promise<KpiAccount> {
+  if (!isSystemAdminEmail(sysAdmin.email)) {
+    throw new Error('Chỉ Admin hệ thống (ckhechag@gmail.com) mới có quyền quản lý tài khoản Hiệu trưởng.');
+  }
+  const cleanEmail = normalizeEmail(input.email);
+  if (!isValidGmailAddress(cleanEmail)) {
+    throw new Error('Địa chỉ Gmail không hợp lệ.');
+  }
+  if (cleanEmail === PRIMARY_SYSTEM_ADMIN_EMAIL) {
+    throw new Error('Không thể thêm hoặc chỉnh sửa tài khoản Admin hệ thống trong danh sách Hiệu trưởng.');
+  }
+  if (!input.fullName.trim()) {
+    throw new Error('Vui lòng nhập Họ tên Hiệu trưởng.');
+  }
+  if (!input.schoolName.trim()) {
+    throw new Error('Vui lòng nhập Tên nhà trường / đơn vị.');
+  }
+  assertFirebaseAuthReady(sysAdmin);
+
   const now = Date.now();
+  const isActive = input.active !== undefined ? Boolean(input.active) : true;
   const payload = sanitizeFirestoreData({
     id: cleanEmail,
     email: cleanEmail,
-    name: (user.name || 'Hiệu trưởng').trim().slice(0, 200),
-    fullName: (user.name || 'Hiệu trưởng').trim().slice(0, 200),
-    schoolName: 'Ban Giám hiệu',
-    position: 'Hiệu trưởng',
+    fullName: input.fullName.trim().slice(0, 200),
+    name: input.fullName.trim().slice(0, 200),
+    schoolName: input.schoolName.trim().slice(0, 200),
+    department: input.schoolName.trim().slice(0, 200),
+    position: input.position?.trim().slice(0, 120) || 'Hiệu trưởng',
+    phone: input.phone?.trim().slice(0, 32) || undefined,
     role: 'admin',
-    active: true,
-    isActive: true,
-    status: 'active',
-    uid: auth.currentUser?.uid || (user.id !== 'guest' ? user.id : undefined),
-    userUid: auth.currentUser?.uid || (user.id !== 'guest' ? user.id : undefined),
-    lastLoginAt: now,
-    activatedAt: now,
-    updatedAt: now,
+    isActive,
+    status: isActive ? 'active' : 'inactive',
+    tenantAdminEmail: cleanEmail,
+    adminEmail: cleanEmail,
     createdByEmail: PRIMARY_SYSTEM_ADMIN_EMAIL,
+    ...(isNew ? { createdAt: now } : {}),
+    updatedAt: now,
   });
+
+  const targetPath = `${KPI_COLLECTIONS.accounts}/${cleanEmail}`;
   try {
-    await setDoc(doc(db, KPI_COLLECTIONS.principals, cleanEmail), payload, { merge: true });
-    logKpiPermissionDiagnostic('seed-principal-synced', {
-      path: `${KPI_COLLECTIONS.principals}/${cleanEmail}`,
-    });
-    return mapPrincipalDocToAccount(cleanEmail, payload);
+    await setDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail), payload, { merge: true });
+    clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.principals}/${cleanEmail}`, 'set(seed)', err);
+    recordKpiDiagnosticError(targetPath, isNew ? 'set' : 'update', err);
+    throwFirestoreSyncError(err, isNew ? 'set' : 'update', targetPath);
+  }
+  return mapKpiAccountDoc(cleanEmail, { ...payload, createdAt: now });
+}
+
+export async function togglePrincipalActiveBySystemAdmin(
+  sysAdmin: User,
+  principal: KpiAccount,
+  active: boolean
+): Promise<void> {
+  if (!isSystemAdminEmail(sysAdmin.email)) {
+    throw new Error('Chỉ Admin hệ thống (ckhechag@gmail.com) mới có quyền khóa/mở tài khoản Hiệu trưởng.');
+  }
+  const cleanEmail = normalizeEmail(principal.email);
+  if (cleanEmail === PRIMARY_SYSTEM_ADMIN_EMAIL) {
+    throw new Error('Không thể khóa tài khoản Admin hệ thống.');
+  }
+  assertFirebaseAuthReady(sysAdmin);
+  const targetPath = `${KPI_COLLECTIONS.accounts}/${cleanEmail}`;
+  try {
+    await updateDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail), {
+      isActive: Boolean(active),
+      status: active ? 'active' : 'inactive',
+      tenantAdminEmail: cleanEmail,
+      updatedAt: Date.now(),
+    });
+    if (!active) {
+      await setDoc(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail), {
+        id: cleanEmail,
+        email: cleanEmail,
+        action: 'locked',
+        revokedBySystemAdmin: PRIMARY_SYSTEM_ADMIN_EMAIL,
+        reason: 'Đã tạm khóa bởi Admin hệ thống.',
+        revokedAt: Date.now(),
+      });
+    } else {
+      await deleteDoc(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail)).catch(() => {});
+    }
+    clearKpiDiagnosticError();
+  } catch (err) {
+    recordKpiDiagnosticError(targetPath, 'update', err);
+    throwFirestoreSyncError(err, 'update', targetPath);
+  }
+}
+
+export async function deletePrincipalBySystemAdmin(
+  sysAdmin: User,
+  principalEmail: string
+): Promise<void> {
+  if (!isSystemAdminEmail(sysAdmin.email)) {
+    throw new Error('Chỉ Admin hệ thống (ckhechag@gmail.com) mới có quyền xóa tài khoản Hiệu trưởng.');
+  }
+  const cleanEmail = normalizeEmail(principalEmail);
+  if (cleanEmail === PRIMARY_SYSTEM_ADMIN_EMAIL) {
+    throw new Error('Không thể xóa tài khoản Admin hệ thống.');
+  }
+  assertFirebaseAuthReady(sysAdmin);
+  const targetPath = `${KPI_COLLECTIONS.accounts}/${cleanEmail}`;
+  try {
+    await deleteDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail));
+    await deleteDoc(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail)).catch(() => {});
+    clearKpiDiagnosticError();
+  } catch (err) {
+    recordKpiDiagnosticError(targetPath, 'delete', err);
+    throwFirestoreSyncError(err, 'delete', targetPath);
+  }
+}
+
+// ==================== ROLE LOOKUP ON LOGIN ====================
+
+export async function getKpiAccountByEmail(
+  user: User,
+  email: string
+): Promise<KpiAccount | null> {
+  const cleanEmail = normalizeEmail(email);
+  if (!isValidGmailAddress(cleanEmail) || !canSyncKpiWithFirestore(user)) return null;
+  if (isSystemAdminEmail(cleanEmail)) return null;
+
+  try {
+    const snap = await getDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail));
+    if (snap.exists()) {
+      return mapKpiAccountDoc(snap.id, snap.data() as Record<string, unknown>);
+    }
+    return null;
+  } catch (err) {
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.accounts}/${cleanEmail}`, 'get', err);
     return null;
   }
 }
 
+export async function seedPrincipalRecordIfNeeded(_user: User): Promise<KpiAccount | null> {
+  return null;
+}
+
+export async function lookupMyKpiAccountFallback(
+  _user: User,
+  _email?: string
+): Promise<{
+  account: KpiAccount | null;
+  matchedDocId?: string;
+  isLegacyDocId?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}> {
+  return { account: null };
+}
+
+/**
+ * Exact login role check flow for non-ckhechag@gmail.com users:
+ * 1. Single GET on revoked_admins/{myEmail}
+ * 2. Single GET on kpi_accounts/{myEmail} (NEVER calls list on kpi_accounts for user!)
+ * 3. Pulls scoped tasks matching where('adminEmail'|'assigneeEmail', '==', myEmail)
+ */
 export async function fetchMyKpiAccountFromServer(
   user: User
 ): Promise<{
@@ -1294,166 +1233,54 @@ export async function fetchMyKpiAccountFromServer(
   errorMessage?: string;
 }> {
   const cleanEmail = normalizeEmail(user.email);
-  if (!isValidGmailAddress(cleanEmail)) {
+  if (!isValidGmailAddress(cleanEmail) || isSystemAdminEmail(cleanEmail)) {
     return { account: null, revoked: null };
   }
   assertFirebaseAuthReady(user);
 
-  const [revRes, principalRes, staffRes] = await Promise.allSettled([
-    getDocFromServer(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail)),
-    getDocFromServer(doc(db, KPI_COLLECTIONS.principals, cleanEmail)),
-    getDocFromServer(doc(db, KPI_COLLECTIONS.staff, cleanEmail)),
-  ]);
-
-  if (revRes.status === 'fulfilled' && revRes.value.exists()) {
-    logKpiPermissionDiagnostic(
-      'account-revoked',
-      { path: `${KPI_COLLECTIONS.revokedAdmins}/${cleanEmail}`, operation: 'get(server)' },
-      'warn'
-    );
-    return { account: null, revoked: revRes.value.data() as RevokedAccountRecord };
-  }
-  if (revRes.status === 'rejected') {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.revokedAdmins}/${cleanEmail}`, 'get(server)', revRes.reason);
+  const revoked = await checkIfEmailRevoked(user, cleanEmail);
+  if (revoked) {
+    return { account: null, revoked };
   }
 
   let foundAccount: KpiAccount | null = null;
-  let isLegacyDocId = false;
-  let lookupError: KpiDiagnosticError | null = null;
-
-  // Priority 1: Principal record in kpi_principals/{email}
-  if (principalRes.status === 'fulfilled' && principalRes.value.exists()) {
-    foundAccount = mapPrincipalDocToAccount(
-      principalRes.value.id,
-      principalRes.value.data() as Record<string, unknown>
-    );
-    clearKpiDiagnosticError();
-    logKpiPermissionDiagnostic('principal-doc-found', {
-      path: `${KPI_COLLECTIONS.principals}/${cleanEmail}`,
-      active: foundAccount.isActive,
-    });
-  } else if (principalRes.status === 'rejected') {
-    lookupError = recordKpiDiagnosticError(
-      `${KPI_COLLECTIONS.principals}/${cleanEmail}`,
-      'get(server)',
-      principalRes.reason
-    );
-  }
-
-  // Priority 2: Anti-demotion seed Principal (giaitri849@gmail.com)
-  if (!foundAccount && isSeedPrincipalEmail(cleanEmail)) {
-    const seeded = await seedPrincipalRecordIfNeeded(user);
-    foundAccount =
-      seeded ||
-      mapPrincipalDocToAccount(cleanEmail, {
-        email: cleanEmail,
-        name: user.name || 'Hiệu trưởng',
-        schoolName: 'Ban Giám hiệu',
-        active: true,
-        updatedAt: Date.now(),
-      });
-    // Do NOT hide real Firestore errors on seed Principal so Diagnostic Bar still shows them
-    if (lookupError) {
-      return {
-        account: foundAccount,
-        revoked: null,
-        errorCode: lookupError.code,
-        errorMessage: formatFirestoreSyncError({ code: lookupError.code, message: lookupError.message }).message,
-      };
-    }
-  }
-
-  // Priority 3: Staff record in kpi_staff/{email}
-  if (!foundAccount) {
-    if (staffRes.status === 'fulfilled' && staffRes.value.exists()) {
-      foundAccount = mapStaffDocToAccount(
-        staffRes.value.id,
-        staffRes.value.data() as Record<string, unknown>
-      );
+  try {
+    const snap = await getDocFromServer(doc(db, KPI_COLLECTIONS.accounts, cleanEmail));
+    if (snap.exists()) {
+      foundAccount = mapKpiAccountDoc(snap.id, snap.data() as Record<string, unknown>);
       clearKpiDiagnosticError();
-      logKpiPermissionDiagnostic('staff-doc-found', {
-        path: `${KPI_COLLECTIONS.staff}/${cleanEmail}`,
-        active: foundAccount.isActive,
-      });
-    } else if (staffRes.status === 'rejected') {
-      lookupError = recordKpiDiagnosticError(
-        `${KPI_COLLECTIONS.staff}/${cleanEmail}`,
-        'get(server)',
-        staffRes.reason
-      );
     }
-  }
-
-  // Priority 4: Fallback query strictly by email on kpi_staff (catches non-canonical doc IDs)
-  if (!foundAccount && lookupError?.code !== 'unauthenticated') {
-    const fb = await lookupMyKpiAccountFallback(user, cleanEmail);
-    if (fb.account) {
-      foundAccount = fb.account;
-      isLegacyDocId = Boolean(fb.isLegacyDocId);
-      lookupError = null;
-      clearKpiDiagnosticError();
-    } else if (fb.errorCode && !lookupError) {
-      lookupError = {
-        path: `${KPI_COLLECTIONS.staff}?email==${cleanEmail}`,
-        operation: 'list(server)',
-        code: fb.errorCode,
-        message: fb.errorMessage || '',
-        timestamp: Date.now(),
-      };
-    }
-  }
-
-  // Priority 5: Legacy read-only fallback on kpi_accounts/{email} for unmigrated data
-  if (!foundAccount && lookupError?.code !== 'unauthenticated') {
-    try {
-      const legacySnap = await getDocFromServer(doc(db, KPI_COLLECTIONS.legacyAccounts, cleanEmail));
-      if (legacySnap.exists()) {
-        foundAccount = normalizeKpiAccountRecord(
-          legacySnap.id,
-          legacySnap.data() as Partial<KpiAccount>
-        );
-        isLegacyDocId = true;
-        lookupError = null;
-        clearKpiDiagnosticError();
-      }
-    } catch {
-      // Ignore if legacy collection is unused or restricted
-    }
+  } catch (err) {
+    const entry = recordKpiDiagnosticError(`${KPI_COLLECTIONS.accounts}/${cleanEmail}`, 'get(server)', err);
+    return {
+      account: null,
+      revoked: null,
+      errorCode: entry.code,
+      errorMessage: formatFirestoreSyncError(err, 'get(server)', `${KPI_COLLECTIONS.accounts}/${cleanEmail}`).message,
+    };
   }
 
   if (!foundAccount) {
-    if (lookupError) {
-      return {
-        account: null,
-        revoked: null,
-        errorCode: lookupError.code,
-        errorMessage: formatFirestoreSyncError({
-          code: lookupError.code,
-          message: lookupError.message,
-        }).message,
-      };
-    }
     return { account: null, revoked: null };
   }
 
-  const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  safeLocalSave(LOCAL_KEYS.accounts, [
-    foundAccount,
-    ...local.filter((x) => normalizeEmail(x.email) !== cleanEmail),
-  ]);
+  // If user, check whether their tenantAdminEmail has been revoked
+  if (foundAccount.role === 'user' && foundAccount.tenantAdminEmail) {
+    const adminRevoked = await checkIfEmailRevoked(user, foundAccount.tenantAdminEmail);
+    if (adminRevoked) {
+      return { account: null, revoked: adminRevoked };
+    }
+  }
 
-  // Immediately pull fresh tasks from server (kpi_tasks)
+  // Pull fresh scoped tasks immediately for instant UX
   let assignments: KpiAssignment[] | undefined;
   if (isAccountActive(foundAccount)) {
     try {
       const taskQuery =
         foundAccount.role === 'admin'
-          ? query(collection(db, KPI_COLLECTIONS.tasks), limit(200))
-          : query(
-              collection(db, KPI_COLLECTIONS.tasks),
-              where('assigneeEmail', '==', cleanEmail),
-              limit(200)
-            );
+          ? query(collection(db, KPI_COLLECTIONS.assignments), where('adminEmail', '==', cleanEmail))
+          : query(collection(db, KPI_COLLECTIONS.assignments), where('assigneeEmail', '==', cleanEmail));
+
       const tSnap = await getDocsFromServer(taskQuery);
       const list: KpiAssignment[] = [];
       tSnap.forEach((d) => {
@@ -1462,7 +1289,7 @@ export async function fetchMyKpiAccountFromServer(
       list.sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
       assignments = list;
     } catch (err) {
-      recordKpiDiagnosticError(KPI_COLLECTIONS.tasks, 'list(server)', err);
+      recordKpiDiagnosticError(KPI_COLLECTIONS.assignments, 'list(server)', err);
     }
   }
 
@@ -1470,8 +1297,46 @@ export async function fetchMyKpiAccountFromServer(
     account: foundAccount,
     revoked: null,
     assignments,
-    isLegacyDocId,
   };
+}
+
+// ==================== PRINCIPAL: STAFF CRUD (kpi_accounts scoped by tenantAdminEmail) ====================
+
+export async function checkStaffEmailAvailability(
+  principalUser: User,
+  targetEmail: string
+): Promise<void> {
+  const cleanTarget = normalizeEmail(targetEmail);
+  const myEmail = normalizeEmail(principalUser.email);
+  if (!isValidGmailAddress(cleanTarget)) {
+    throw new Error('Địa chỉ Email Google không hợp lệ.');
+  }
+  if (cleanTarget === PRIMARY_SYSTEM_ADMIN_EMAIL) {
+    throw new Error('Không thể thêm tài khoản Admin hệ thống vào danh sách nhân sự.');
+  }
+  if (cleanTarget === myEmail) {
+    throw new Error('Không thể tự thêm email Hiệu trưởng vào danh sách nhân sự.');
+  }
+  assertFirebaseAuthReady(principalUser);
+
+  try {
+    const snap = await getDoc(doc(db, KPI_COLLECTIONS.accounts, cleanTarget));
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      const existingAdmin = normalizeEmail(String(data.tenantAdminEmail || data.adminEmail || ''));
+      if (data.role === 'admin' || (existingAdmin && existingAdmin !== myEmail)) {
+        throw new Error('Email này đã thuộc quyền quản lý của một đơn vị/Hiệu trưởng khác');
+      }
+    }
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      throw new Error('Email này đã thuộc quyền quản lý của một đơn vị/Hiệu trưởng khác');
+    }
+    if (err instanceof Error && err.message.includes('đơn vị/Hiệu trưởng khác')) {
+      throw err;
+    }
+    throwFirestoreSyncError(err, 'get', `${KPI_COLLECTIONS.accounts}/${cleanTarget}`);
+  }
 }
 
 export async function saveKpiAccount(
@@ -1489,155 +1354,100 @@ export async function saveKpiAccount(
   },
   isNew: boolean
 ): Promise<KpiAccount> {
+  const actorEmail = normalizeEmail(actor.email);
+  const isSysAdmin = isSystemAdminEmail(actorEmail);
   const cleanEmail = normalizeEmail(accountInput.email);
   if (!isValidGmailAddress(cleanEmail)) {
     throw new Error('Email Google không hợp lệ. Vui lòng nhập đúng định dạng (ví dụ: giaovien@gmail.com).');
   }
   assertFirebaseAuthReady(actor);
 
+  if (isNew && !isSysAdmin) {
+    await checkStaffEmailAvailability(actor, cleanEmail);
+  }
+
   const now = Date.now();
-  const actorEmail = normalizeEmail(actor.email);
-  const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  const prev = existingLocal.find((a) => normalizeEmail(a.email) === cleanEmail);
-
-  const resolvedTenantAdmin =
-    accountInput.role === 'admin'
-      ? cleanEmail
-      : normalizeEmail(accountInput.tenantAdminEmail || prev?.tenantAdminEmail || actorEmail);
-
   const isActive = Boolean(accountInput.isActive);
-  const account: KpiAccount = {
+  const role: KpiRole = isSysAdmin ? accountInput.role : 'user';
+  const tenantAdminEmail = role === 'admin' ? cleanEmail : normalizeEmail(accountInput.tenantAdminEmail || actorEmail);
+
+  const payload = sanitizeFirestoreData({
     id: cleanEmail,
     email: cleanEmail,
     fullName: accountInput.fullName.trim().slice(0, 200),
+    name: accountInput.fullName.trim().slice(0, 200),
     position: accountInput.position?.trim().slice(0, 120) || undefined,
     department: accountInput.department?.trim().slice(0, 160) || undefined,
-    schoolName: accountInput.schoolName?.trim().slice(0, 200) || prev?.schoolName || undefined,
-    phone: accountInput.phone?.trim().slice(0, 32) || prev?.phone || undefined,
-    role: accountInput.role,
+    schoolName: accountInput.schoolName?.trim().slice(0, 200) || undefined,
+    phone: accountInput.phone?.trim().slice(0, 32) || undefined,
+    role,
     isActive,
     status: isActive ? 'active' : 'inactive',
-    tenantAdminEmail: resolvedTenantAdmin || undefined,
-    userUid: prev?.userUid,
-    createdByEmail: normalizeEmail(prev?.createdByEmail || actorEmail),
-    activatedAt: prev?.activatedAt,
-    lastLoginAt: prev?.lastLoginAt,
-    createdAt: prev?.createdAt || now,
+    tenantAdminEmail,
+    adminEmail: tenantAdminEmail,
+    adminName: (actor.name || 'Hiệu trưởng').trim().slice(0, 200),
+    createdByEmail: actorEmail,
+    ...(isNew ? { createdAt: now } : {}),
     updatedAt: now,
-  };
+  });
 
-  const targetCollection =
-    account.role === 'admin' ? KPI_COLLECTIONS.principals : KPI_COLLECTIONS.staff;
-  const targetPath = `${targetCollection}/${cleanEmail}`;
-  const docPayload =
-    account.role === 'admin'
-      ? buildPrincipalFirestorePayload(account)
-      : buildStaffFirestorePayload(account, resolvedTenantAdmin);
-
+  const targetPath = `${KPI_COLLECTIONS.accounts}/${cleanEmail}`;
   try {
-    await setDoc(doc(db, targetCollection, cleanEmail), docPayload, { merge: true });
+    await setDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail), payload, { merge: true });
     clearKpiDiagnosticError();
-    logKpiPermissionDiagnostic('save-account-success', {
-      path: targetPath,
-      operation: isNew ? 'set(merge)' : 'update(merge)',
-      role: account.role,
-      active: account.isActive,
-      principalEmail: account.role === 'user' ? resolvedTenantAdmin : cleanEmail,
-    });
   } catch (err) {
     recordKpiDiagnosticError(targetPath, isNew ? 'set' : 'update', err);
-    throwFirestoreSyncError(err);
+    throwFirestoreSyncError(err, isNew ? 'set' : 'update', targetPath);
   }
 
-  // Mirror to local cache ONLY after Firestore commit succeeds
-  safeLocalSave(LOCAL_KEYS.accounts, [
-    account,
-    ...existingLocal.filter((a) => normalizeEmail(a.email) !== cleanEmail),
-  ]);
-  notifyLocalListeners('accounts');
-  return account;
+  return mapKpiAccountDoc(cleanEmail, { ...payload, createdAt: now });
 }
 
 export async function markKpiAccountActivated(user: User, account: KpiAccount): Promise<void> {
-  const now = Date.now();
-  const effectiveUid = auth.currentUser?.uid || (user.id && user.id !== 'guest' ? user.id : '');
-  const needsUid = Boolean(effectiveUid && account.userUid !== effectiveUid);
-  const needsActivatedAt = !account.activatedAt;
-  if (!needsActivatedAt && !needsUid && account.lastLoginAt && now - account.lastLoginAt < 1000 * 60 * 15) {
-    return;
-  }
+  if (isSystemAdminEmail(user.email)) return;
   const cleanEmail = normalizeEmail(account.email);
-  if (account.id && account.id !== cleanEmail) {
-    logKpiPermissionDiagnostic(
-      'skip-activation-legacy-id',
-      { email: cleanEmail, docId: account.id },
-      'warn'
-    );
+  const now = Date.now();
+  if (account.lastLoginAt && now - account.lastLoginAt < 1000 * 60 * 15 && account.userUid === auth.currentUser?.uid) {
     return;
   }
-  const targetCollection =
-    account.role === 'admin' ? KPI_COLLECTIONS.principals : KPI_COLLECTIONS.staff;
+  if (!canSyncKpiWithFirestore(user)) return;
+
   const patch: Record<string, unknown> = {
     lastLoginAt: now,
     activatedAt: account.activatedAt || now,
-    updatedAt: now,
-    ...(effectiveUid ? { uid: effectiveUid, userUid: effectiveUid } : {}),
   };
+  if (auth.currentUser?.uid) {
+    patch.userUid = auth.currentUser.uid;
+    patch.uid = auth.currentUser.uid;
+  }
+  if (user.name) patch.displayName = user.name.slice(0, 200);
+  if (user.picture) patch.photoURL = user.picture.slice(0, 1024);
 
-  if (canSyncKpiWithFirestore(user)) {
-    try {
-      await setDoc(doc(db, targetCollection, cleanEmail), sanitizeFirestoreData(patch), {
-        merge: true,
-      });
-      const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-      safeLocalSave(
-        LOCAL_KEYS.accounts,
-        existingLocal.map((a) =>
-          normalizeEmail(a.email) === cleanEmail
-            ? {
-                ...a,
-                lastLoginAt: now,
-                activatedAt: a.activatedAt || now,
-                updatedAt: now,
-                ...(effectiveUid ? { userUid: effectiveUid } : {}),
-              }
-            : a
-        )
-      );
-    } catch (err) {
-      logKpiPermissionDiagnostic(
-        'mark-activated-warning',
-        {
-          path: `${targetCollection}/${cleanEmail}`,
-          operation: 'update(merge)',
-          code: extractFirestoreErrorCode(err),
-          message: err instanceof Error ? err.message : String(err),
-        },
-        'warn'
-      );
-    }
+  try {
+    await updateDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail), patch);
+  } catch (err) {
+    logKpiPermissionDiagnostic(
+      'mark-account-activated-warning',
+      {
+        path: `${KPI_COLLECTIONS.accounts}/${cleanEmail}`,
+        code: extractFirestoreErrorCode(err),
+      },
+      'warn'
+    );
   }
 }
 
 export async function deleteKpiAccount(actor: User, email: string): Promise<void> {
   const cleanEmail = normalizeEmail(email);
   assertFirebaseAuthReady(actor);
-  const existingLocal = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  const target = existingLocal.find((a) => normalizeEmail(a.email) === cleanEmail);
-  const primaryCol =
-    target?.role === 'admin' ? KPI_COLLECTIONS.principals : KPI_COLLECTIONS.staff;
+  const targetPath = `${KPI_COLLECTIONS.accounts}/${cleanEmail}`;
   try {
-    await deleteDoc(doc(db, primaryCol, cleanEmail));
+    await deleteDoc(doc(db, KPI_COLLECTIONS.accounts, cleanEmail));
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${primaryCol}/${cleanEmail}`, 'delete', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(targetPath, 'delete', err);
+    throwFirestoreSyncError(err, 'delete', targetPath);
   }
-  safeLocalSave(
-    LOCAL_KEYS.accounts,
-    existingLocal.filter((a) => normalizeEmail(a.email) !== cleanEmail)
-  );
-  notifyLocalListeners('accounts');
 }
 
 export async function bootstrapFirstPrincipalAdmin(_user: User): Promise<KpiAccount> {
@@ -1646,6 +1456,12 @@ export async function bootstrapFirstPrincipalAdmin(_user: User): Promise<KpiAcco
   );
 }
 
+/**
+ * Subscribe strictly matching firestore.rules allow list:
+ * - system_admin: collection(db, 'kpi_accounts')
+ * - admin: where('tenantAdminEmail', '==', myEmail)
+ * - user: NEVER calls list on kpi_accounts (returns noop [])
+ */
 export function subscribeKpiAccounts(
   user: User,
   isAdmin: boolean,
@@ -1653,227 +1469,42 @@ export function subscribeKpiAccounts(
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const cleanEmail = normalizeEmail(user.email);
-  const isSysAdmin = isSystemAdminEmail(cleanEmail);
-
-  const filterForTenant = (list: KpiAccount[]): KpiAccount[] => {
-    if (isSysAdmin) return list;
-    if (isAdmin) {
-      return list.filter(
-        (a) =>
-          normalizeEmail(a.email) === cleanEmail ||
-          normalizeEmail(a.tenantAdminEmail) === cleanEmail ||
-          normalizeEmail(a.createdByEmail) === cleanEmail
-      );
-    }
-    return list.filter((a) => normalizeEmail(a.email) === cleanEmail);
-  };
-
-  if (canSyncKpiWithFirestore(user)) {
-    if (isAdmin || isSysAdmin) {
-      let principalsMap = new Map<string, KpiAccount>();
-      let staffMap = new Map<string, KpiAccount>();
-
-      const emitMerged = () => {
-        const mergedMap = new Map<string, KpiAccount>();
-        staffMap.forEach((v, k) => mergedMap.set(k, v));
-        principalsMap.forEach((v, k) => mergedMap.set(k, v));
-        const list = Array.from(mergedMap.values());
-        const filtered = filterForTenant(list);
-        filtered.sort((a, b) => {
-          if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
-          return a.fullName.localeCompare(b.fullName, 'vi');
-        });
-        safeLocalSave(LOCAL_KEYS.accounts, filtered);
-        onData(filtered);
-      };
-
-      const unsubPrincipals = onSnapshot(
-        query(collection(db, KPI_COLLECTIONS.principals), limit(200)),
-        (snap) => {
-          const next = new Map<string, KpiAccount>();
-          snap.forEach((d) => {
-            const acc = mapPrincipalDocToAccount(d.id, d.data() as Record<string, unknown>);
-            if (acc.email) next.set(acc.email, acc);
-          });
-          principalsMap = next;
-          emitMerged();
-        },
-        (err) => {
-          recordKpiDiagnosticError(KPI_COLLECTIONS.principals, 'list(snapshot)', err);
-          onError?.(err);
-        }
-      );
-
-      const unsubStaff = onSnapshot(
-        query(collection(db, KPI_COLLECTIONS.staff), limit(200)),
-        (snap) => {
-          const next = new Map<string, KpiAccount>();
-          snap.forEach((d) => {
-            const acc = mapStaffDocToAccount(d.id, d.data() as Record<string, unknown>);
-            if (!acc.email) return;
-            const prev = next.get(acc.email);
-            if (!prev || d.id === acc.email) {
-              next.set(acc.email, acc);
-            }
-          });
-          staffMap = next;
-          emitMerged();
-        },
-        (err) => {
-          recordKpiDiagnosticError(KPI_COLLECTIONS.staff, 'list(snapshot)', err);
-          onError?.(err);
-        }
-      );
-
-      return () => {
-        unsubPrincipals();
-        unsubStaff();
-      };
-    }
-
-    // Staff strictly listens only to their own doc in kpi_staff/{email}
-    return onSnapshot(
-      doc(db, KPI_COLLECTIONS.staff, cleanEmail),
-      (snap) => {
-        if (snap.exists()) {
-          onData([mapStaffDocToAccount(snap.id, snap.data() as Record<string, unknown>)]);
-        } else {
-          onData([]);
-        }
-      },
-      (err) => {
-        recordKpiDiagnosticError(`${KPI_COLLECTIONS.staff}/${cleanEmail}`, 'get(snapshot)', err);
-        onError?.(err);
-      }
-    );
+  if (!isAdmin || !canSyncKpiWithFirestore(user)) {
+    onData([]);
+    return () => {};
   }
 
-  onData([]);
-  return () => {};
-}
+  const colRef = collection(db, KPI_COLLECTIONS.accounts);
+  const q = isSystemAdminEmail(cleanEmail)
+    ? query(colRef)
+    : query(colRef, where('tenantAdminEmail', '==', cleanEmail));
 
-// ==================== ASSIGNMENTS ====================
+  const diagPath = isSystemAdminEmail(cleanEmail)
+    ? KPI_COLLECTIONS.accounts
+    : `${KPI_COLLECTIONS.accounts}?tenantAdminEmail==${cleanEmail}`;
 
-export async function createKpiAssignment(
-  adminUser: User,
-  input: {
-    title: string;
-    description: string;
-    priority: KpiPriority;
-    startDate: string;
-    dueDate: string;
-    linkUrl?: string;
-    attachments: KpiAttachment[];
-    assignee: KpiAccount;
-  }
-): Promise<KpiAssignment> {
-  const now = Date.now();
-  const id = generateId('kpi');
-  const period = extractPeriodFromDate(input.dueDate);
-  const adminEmail = normalizeEmail(adminUser.email);
-  const assigneeEmail = normalizeEmail(input.assignee.email);
-
-  const history: KpiHistoryLog[] = [
-    {
-      id: generateId('log'),
-      action: 'assigned',
-      actorEmail: adminEmail,
-      actorName: adminUser.name || 'Hiệu trưởng',
-      message: `Giao công việc "${input.title.trim()}" cho ${input.assignee.fullName} (hạn ${input.dueDate}).`,
-      timestamp: now,
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: KpiAccount[] = [];
+      snap.forEach((d) => {
+        const mapped = mapKpiAccountDoc(d.id, d.data() as Record<string, unknown>);
+        if (isSystemAdminEmail(cleanEmail) && normalizeEmail(mapped.email) === PRIMARY_SYSTEM_ADMIN_EMAIL) {
+          return;
+        }
+        list.push(mapped);
+      });
+      list.sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi'));
+      onData(list);
     },
-  ];
-
-  const assignment: KpiAssignment = {
-    id,
-    tenantAdminEmail: adminEmail,
-    title: input.title.trim().slice(0, 512),
-    description: input.description.trim().slice(0, 8000),
-    priority: input.priority,
-    startDate: input.startDate.slice(0, 32),
-    dueDate: input.dueDate.slice(0, 32),
-    linkUrl: input.linkUrl ? (ensureHttpUrl(input.linkUrl) || '').slice(0, 2048) : undefined,
-    attachments: input.attachments || [],
-    adminEmail,
-    adminName: (adminUser.name || 'Hiệu trưởng').slice(0, 200),
-    assigneeEmail,
-    assigneeName: (input.assignee.fullName || assigneeEmail).slice(0, 200),
-    assigneeDepartment: input.assignee.department?.slice(0, 160) || undefined,
-    status: 'assigned',
-    rejectionCount: 0,
-    history,
-    periodMonth: period.periodMonth,
-    periodQuarter: period.periodQuarter,
-    periodYear: period.periodYear,
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  assertFirebaseAuthReady(adminUser);
-
-  const fsPayload = sanitizeFirestoreData({
-    ...assignment,
-    attachments: stripLargeDataUrls(assignment.attachments),
-    history: sanitizeHistory(assignment.history),
-  });
-  ensureFirestoreDocUnderLimit(fsPayload);
-
-  try {
-    // Always upsert canonical kpi_staff/{assigneeEmail} so assigned user immediately passes permission check
-    if (isValidGmailAddress(assigneeEmail) && assigneeEmail !== adminEmail) {
-      await setDoc(
-        doc(db, KPI_COLLECTIONS.staff, assigneeEmail),
-        buildStaffFirestorePayload(
-          {
-            ...input.assignee,
-            id: assigneeEmail,
-            email: assigneeEmail,
-            fullName: (input.assignee.fullName || assigneeEmail).slice(0, 200),
-            role: 'user',
-            isActive: true,
-            status: 'active',
-            tenantAdminEmail: adminEmail,
-            createdByEmail: adminEmail,
-            createdAt: now,
-            updatedAt: now,
-          },
-          adminEmail
-        ),
-        { merge: true }
-      );
+    (err) => {
+      recordKpiDiagnosticError(diagPath, 'list(snapshot)', err);
+      onError?.(err);
     }
-    const taskPayload = sanitizeFirestoreData({
-      ...fsPayload,
-      assigneeEmail,
-      assignerEmail: adminEmail,
-      reports: [],
-    });
-    await setDoc(doc(db, KPI_COLLECTIONS.tasks, id), taskPayload);
-    clearKpiDiagnosticError();
-  } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${id}`, 'set', err);
-    throwFirestoreSyncError(err);
-  }
-
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(LOCAL_KEYS.assignments, [assignment, ...localList]);
-  notifyLocalListeners('assignments');
-
-  // Create targeted notification strictly for the assigned User
-  await createKpiNotification(adminUser, {
-    recipientEmail: assigneeEmail,
-    tenantAdminEmail: adminEmail,
-    assignmentId: id,
-    assignmentTitle: assignment.title,
-    type: 'new_assignment',
-    message: `Hiệu trưởng ${assignment.adminName} vừa giao công việc mới: "${assignment.title}".`,
-    priority: assignment.priority,
-    dueDate: assignment.dueDate,
-    attachmentCount: assignment.attachments.length,
-  });
-
-  return assignment;
+  );
 }
+
+// ==================== ASSIGNMENTS (kpi_tasks) ====================
 
 export interface BatchAssignmentProgress {
   stage: 'uploading' | 'sharing' | 'creating' | 'done';
@@ -1881,12 +1512,6 @@ export interface BatchAssignmentProgress {
   percent: number;
 }
 
-/**
- * Batch assign a task with all 7 required fields to multiple users simultaneously:
- * 1) Uploads each raw file ONCE to Google Drive (MY WORK - TIEN DO KPI/<year>)
- * 2) Shares reader permissions concurrently to ALL selected Gmails (Promise.allSettled + anyone fallback)
- * 3) Creates N independent KpiAssignment docs + N targeted KpiNotification docs via chunked writeBatch (400/batch)
- */
 export async function createBatchAssignments(
   adminUser: User,
   input: {
@@ -1907,20 +1532,26 @@ export async function createBatchAssignments(
   sharedCount: number;
   failedShareEmails: string[];
 }> {
+  if (isSystemAdminEmail(adminUser.email)) {
+    throw new Error('Admin hệ thống không có quyền giao việc cho nhân sự nhà trường.');
+  }
   const uniqueAssignees = Array.from(
     new Map(input.assignees.map((a) => [normalizeEmail(a.email), a])).values()
   );
   if (uniqueAssignees.length === 0) {
-    throw new Error('Vui lòng chọn ít nhất 01 người nhận công việc.');
+    throw new Error('Vui lòng chọn ít nhất 01 nhân sự nhận công việc.');
   }
+  assertFirebaseAuthReady(adminUser);
 
+  const adminEmail = normalizeEmail(adminUser.email);
+  const adminName = (adminUser.name || 'Hiệu trưởng').slice(0, 200);
   const targetEmails = uniqueAssignees.map((a) => normalizeEmail(a.email));
   const batchId = uniqueAssignees.length > 1 ? generateId('batch') : undefined;
   const batchTotal = uniqueAssignees.length;
   const failedShareSet = new Set<string>();
   let sharedCount = 0;
 
-  // Step 1: Share all already-uploaded Drive attachments with every selected Gmail once
+  // Step 1: Share Drive attachments if token is present
   const driveAttachments = (input.attachments || []).filter(
     (att) => att.driveFileId && !att.driveFileId.startsWith('local_')
   );
@@ -1928,7 +1559,7 @@ export async function createBatchAssignments(
     onProgress?.({
       stage: 'sharing',
       message: `Đang chia sẻ quyền xem ${driveAttachments.length} tệp Drive cho ${targetEmails.length} tài khoản...`,
-      percent: 40,
+      percent: 35,
     });
     for (const att of driveAttachments) {
       const shareRes = await driveService.shareFileWithMultipleUsers(
@@ -1941,174 +1572,114 @@ export async function createBatchAssignments(
     }
   }
 
-  // Step 2: Build N independent assignments & N targeted notifications
+  // Step 2: Ensure each assignee is active and owned by this Principal FIRST (so Firestore rules get() passes!)
   onProgress?.({
     stage: 'creating',
-    message: `Đang tạo ${batchTotal} đầu việc & bắn pop-up đích danh cho từng người...`,
-    percent: 75,
+    message: `Đang tạo ${batchTotal} công việc & gửi thông báo đích danh...`,
+    percent: 70,
   });
 
   const now = Date.now();
   const period = extractPeriodFromDate(input.dueDate);
-  const adminEmail = normalizeEmail(adminUser.email);
-  const adminName = (adminUser.name || 'Hiệu trưởng').slice(0, 200);
   const cleanTitle = input.title.trim().slice(0, 512);
   const cleanDesc = input.description.trim().slice(0, 8000);
   const cleanLink = input.linkUrl ? (ensureHttpUrl(input.linkUrl) || '').slice(0, 2048) : undefined;
   const safeAttsFs = stripLargeDataUrls(input.attachments || []);
 
   const createdAssignments: KpiAssignment[] = [];
-  const createdNotifications: KpiNotification[] = [];
+  const writes: Array<{ ref: DocumentReference; data: Record<string, unknown> }> = [];
 
   for (const assignee of uniqueAssignees) {
-    const id = generateId('kpi');
     const assigneeEmail = normalizeEmail(assignee.email);
+    const id = generateId('kpi');
     const history: KpiHistoryLog[] = [
       {
         id: generateId('log'),
         action: 'assigned',
         actorEmail: adminEmail,
         actorName: adminName,
-        message:
-          batchTotal > 1
-            ? `Giao công việc theo đợt (${batchTotal} người): "${cleanTitle}" cho ${assignee.fullName} (hạn ${input.dueDate}).`
-            : `Giao công việc "${cleanTitle}" cho ${assignee.fullName} (hạn ${input.dueDate}).`,
+        message: `Giao công việc "${cleanTitle}" cho ${assignee.fullName} (hạn ${input.dueDate}).`,
         timestamp: now,
       },
     ];
 
-    const assignment: KpiAssignment = {
+    const taskDoc = sanitizeFirestoreData({
       id,
       ...(batchId ? { batchId, batchTotal } : {}),
+      adminEmail,
       tenantAdminEmail: adminEmail,
+      adminName,
+      assigneeEmail,
+      assigneeName: (assignee.fullName || assigneeEmail).slice(0, 200),
+      assigneeDepartment: assignee.department?.slice(0, 160) || undefined,
       title: cleanTitle,
       description: cleanDesc,
       priority: input.priority,
       startDate: input.startDate.slice(0, 32),
       dueDate: input.dueDate.slice(0, 32),
       linkUrl: cleanLink,
-      attachments: input.attachments || [],
-      adminEmail,
-      adminName,
-      assigneeEmail,
-      assigneeName: (assignee.fullName || assigneeEmail).slice(0, 200),
-      assigneeDepartment: assignee.department?.slice(0, 160) || undefined,
+      attachments: safeAttsFs,
       status: 'assigned',
       rejectionCount: 0,
-      history,
+      history: sanitizeHistory(history),
+      reports: [],
       periodMonth: period.periodMonth,
       periodQuarter: period.periodQuarter,
       periodYear: period.periodYear,
       createdAt: now,
       updatedAt: now,
-    };
+    });
+    ensureFirestoreDocUnderLimit(taskDoc);
+    writes.push({ ref: doc(db, KPI_COLLECTIONS.assignments, id), data: taskDoc });
 
-    const notif: KpiNotification = {
-      id: generateId('ntf'),
-      recipientEmail: assigneeEmail,
+    const notifId = generateId('ntf');
+    const notifDoc = sanitizeFirestoreData({
+      id: notifId,
+      type: 'TASK_ASSIGNED',
+      adminEmail,
+      tenantAdminEmail: adminEmail,
+      userEmail: assigneeEmail,
       senderEmail: adminEmail,
       senderName: adminName,
-      tenantAdminEmail: adminEmail,
+      recipientEmail: assigneeEmail,
+      taskId: id,
+      taskTitle: cleanTitle,
       assignmentId: id,
       assignmentTitle: cleanTitle,
       ...(batchId ? { batchId } : {}),
-      type: 'new_assignment',
+      reason: '',
       message: `Hiệu trưởng ${adminName} vừa giao công việc mới: "${cleanTitle}".`,
       priority: input.priority,
       dueDate: input.dueDate.slice(0, 32),
       attachmentCount: (input.attachments || []).length,
       isRead: false,
+      popupDismissed: false,
+      readAt: null,
       createdAt: now,
-    };
-
-    createdAssignments.push(assignment);
-    createdNotifications.push(notif);
-  }
-
-  assertFirebaseAuthReady(adminUser);
-
-  // Step 3: Upsert every assignee in canonical kpi_staff/{email} so they immediately see their tasks
-  const writes: Array<{ ref: DocumentReference; data: Record<string, unknown>; merge?: boolean }> = [];
-  for (const assignee of uniqueAssignees) {
-    const cleanAssignee = normalizeEmail(assignee.email);
-    if (!isValidGmailAddress(cleanAssignee) || cleanAssignee === adminEmail) continue;
-    writes.push({
-      ref: doc(db, KPI_COLLECTIONS.staff, cleanAssignee),
-      data: buildStaffFirestorePayload(
-        {
-          ...assignee,
-          id: cleanAssignee,
-          email: cleanAssignee,
-          fullName: (assignee.fullName || cleanAssignee).slice(0, 200),
-          role: 'user',
-          isActive: true,
-          status: 'active',
-          tenantAdminEmail: adminEmail,
-          createdByEmail: adminEmail,
-          createdAt: now,
-          updatedAt: now,
-        },
-        adminEmail
-      ),
-      merge: true,
     });
-  }
+    writes.push({ ref: doc(db, KPI_COLLECTIONS.notifications, notifId), data: notifDoc });
 
-  // Step 4: Commit in chunked Firestore writeBatches to kpi_tasks + kpi_notifications
-  for (const a of createdAssignments) {
-    const docPayload = sanitizeFirestoreData({
-      ...a,
-      assigneeEmail: normalizeEmail(a.assigneeEmail),
-      assignerEmail: adminEmail,
-      reports: [],
-      attachments: safeAttsFs,
-      history: sanitizeHistory(a.history),
-    });
-    ensureFirestoreDocUnderLimit(docPayload);
-    writes.push({
-      ref: doc(db, KPI_COLLECTIONS.tasks, a.id),
-      data: docPayload,
-    });
-  }
-  for (const n of createdNotifications) {
-    writes.push({
-      ref: doc(db, KPI_COLLECTIONS.notifications, n.id),
-      data: { ...sanitizeFirestoreData(n) } as Record<string, unknown>,
-    });
+    createdAssignments.push(mapTaskDocToAssignment(id, taskDoc));
   }
 
   const CHUNK_SIZE = 400;
   for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
     const batch = writeBatch(db);
-    const slice = writes.slice(i, i + CHUNK_SIZE);
-    for (const op of slice) {
-      if (op.merge) {
-        batch.set(op.ref, op.data, { merge: true });
-      } else {
-        batch.set(op.ref, op.data);
-      }
+    for (const op of writes.slice(i, i + CHUNK_SIZE)) {
+      batch.set(op.ref, op.data);
     }
     try {
       await batch.commit();
       clearKpiDiagnosticError();
     } catch (err) {
-      recordKpiDiagnosticError(KPI_COLLECTIONS.tasks, 'batch-set', err);
-      throwFirestoreSyncError(err);
+      recordKpiDiagnosticError(KPI_COLLECTIONS.assignments, 'batch-set', err);
+      throwFirestoreSyncError(err, 'batch-set', KPI_COLLECTIONS.assignments);
     }
   }
 
-  // Update local mirror cache ONLY after Firestore commit succeeds
-  const localAssignments = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(LOCAL_KEYS.assignments, [...createdAssignments, ...localAssignments]);
-  notifyLocalListeners('assignments');
-
-  const localNotifs = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  safeLocalSave(LOCAL_KEYS.notifications, [...createdNotifications, ...localNotifs].slice(0, 250));
-  notifyLocalListeners('notifications');
-
   onProgress?.({
     stage: 'done',
-    message: `Đã giao thành công cho ${batchTotal} người!`,
+    message: `Đã giao thành công cho ${batchTotal} nhân sự!`,
     percent: 100,
   });
 
@@ -2118,6 +1689,26 @@ export async function createBatchAssignments(
     sharedCount,
     failedShareEmails: Array.from(failedShareSet),
   };
+}
+
+export async function createKpiAssignment(
+  adminUser: User,
+  input: {
+    title: string;
+    description: string;
+    priority: KpiPriority;
+    startDate: string;
+    dueDate: string;
+    linkUrl?: string;
+    attachments: KpiAttachment[];
+    assignee: KpiAccount;
+  }
+): Promise<KpiAssignment> {
+  const res = await createBatchAssignments(adminUser, {
+    ...input,
+    assignees: [input.assignee],
+  });
+  return res.assignments[0];
 }
 
 export async function updateKpiAssignmentByAdmin(
@@ -2133,9 +1724,10 @@ export async function updateKpiAssignmentByAdmin(
     attachments: KpiAttachment[];
   }
 ): Promise<KpiAssignment> {
+  assertFirebaseAuthReady(adminUser);
   const now = Date.now();
   const period = extractPeriodFromDate(patch.dueDate);
-  const nextHistory: KpiHistoryLog[] = [
+  const nextHistory: KpiHistoryLog[] = sanitizeHistory([
     ...(existing.history || []),
     {
       id: generateId('log'),
@@ -2145,216 +1737,144 @@ export async function updateKpiAssignmentByAdmin(
       message: 'Cập nhật nội dung / thời hạn công việc.',
       timestamp: now,
     },
-  ];
-  const updated: KpiAssignment = {
-    ...existing,
+  ]);
+
+  const fsPayload = sanitizeFirestoreData({
+    adminEmail: normalizeEmail(existing.adminEmail || adminUser.email),
+    tenantAdminEmail: normalizeEmail(existing.tenantAdminEmail || existing.adminEmail || adminUser.email),
+    assigneeEmail: normalizeEmail(existing.assigneeEmail),
     title: patch.title.trim().slice(0, 512),
     description: patch.description.trim().slice(0, 8000),
     priority: patch.priority,
     startDate: patch.startDate.slice(0, 32),
     dueDate: patch.dueDate.slice(0, 32),
-    linkUrl: patch.linkUrl ? (ensureHttpUrl(patch.linkUrl) || '').slice(0, 2048) : undefined,
-    attachments: patch.attachments || [],
-    history: sanitizeHistory(nextHistory),
+    linkUrl: patch.linkUrl ? (ensureHttpUrl(patch.linkUrl) || '').slice(0, 2048) : '',
+    attachments: stripLargeDataUrls(patch.attachments || []),
+    history: nextHistory,
     periodMonth: period.periodMonth,
     periodQuarter: period.periodQuarter,
     periodYear: period.periodYear,
     updatedAt: now,
-  };
-
-  assertFirebaseAuthReady(adminUser);
-
-  const fsPayload = sanitizeFirestoreData({
-    title: updated.title,
-    description: updated.description,
-    priority: updated.priority,
-    startDate: updated.startDate,
-    dueDate: updated.dueDate,
-    linkUrl: updated.linkUrl || '',
-    attachments: stripLargeDataUrls(updated.attachments),
-    history: updated.history,
-    periodMonth: updated.periodMonth,
-    periodQuarter: updated.periodQuarter,
-    periodYear: updated.periodYear,
-    updatedAt: updated.updatedAt,
   });
   ensureFirestoreDocUnderLimit(fsPayload);
 
   try {
-    await updateDoc(doc(db, KPI_COLLECTIONS.tasks, existing.id), fsPayload);
+    await updateDoc(doc(db, KPI_COLLECTIONS.assignments, existing.id), fsPayload);
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${existing.id}`, 'update', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.assignments}/${existing.id}`, 'update', err);
+    throwFirestoreSyncError(err, 'update', `${KPI_COLLECTIONS.assignments}/${existing.id}`);
   }
-
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(
-    LOCAL_KEYS.assignments,
-    localList.map((a) => (a.id === existing.id ? updated : a))
-  );
-  notifyLocalListeners('assignments');
-  return updated;
+  return { ...existing, ...fsPayload, id: existing.id } as KpiAssignment;
 }
 
 export async function deleteKpiAssignment(adminUser: User, assignmentId: string): Promise<void> {
   assertFirebaseAuthReady(adminUser);
   try {
-    await deleteDoc(doc(db, KPI_COLLECTIONS.tasks, assignmentId));
+    await deleteDoc(doc(db, KPI_COLLECTIONS.assignments, assignmentId));
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${assignmentId}`, 'delete', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.assignments}/${assignmentId}`, 'delete', err);
+    throwFirestoreSyncError(err, 'delete', `${KPI_COLLECTIONS.assignments}/${assignmentId}`);
   }
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(
-    LOCAL_KEYS.assignments,
-    localList.filter((a) => a.id !== assignmentId)
-  );
-  notifyLocalListeners('assignments');
 }
 
+/**
+ * Staff accepts a task: updateDoc ONLY (preserves adminEmail, assigneeEmail, tenantAdminEmail)
+ * setting status = 'accepted'.
+ */
 export async function acceptKpiAssignment(
   user: User,
   assignment: KpiAssignment
 ): Promise<KpiAssignment> {
-  const now = Date.now();
-  const userEmail = normalizeEmail(user.email);
-  const nextHistory: KpiHistoryLog[] = [
-    ...(assignment.history || []),
-    {
-      id: generateId('log'),
-      action: 'accepted',
-      actorEmail: userEmail,
-      actorName: user.name || assignment.assigneeName,
-      message: 'Đã tiếp nhận công việc và bắt đầu thực hiện.',
-      timestamp: now,
-    },
-  ];
-  const updated: KpiAssignment = {
-    ...assignment,
-    status: 'accepted',
-    acceptedAt: now,
-    history: sanitizeHistory(nextHistory),
-    updatedAt: now,
-  };
-
   assertFirebaseAuthReady(user);
-
+  const now = Date.now();
   const fsPayload = sanitizeFirestoreData({
     status: 'accepted',
     acceptedAt: now,
-    history: updated.history,
     updatedAt: now,
   });
   try {
-    await updateDoc(doc(db, KPI_COLLECTIONS.tasks, assignment.id), fsPayload);
+    await updateDoc(doc(db, KPI_COLLECTIONS.assignments, assignment.id), fsPayload);
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${assignment.id}`, 'update(accept)', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.assignments}/${assignment.id}`, 'update(accept)', err);
+    throwFirestoreSyncError(err, 'update(accept)', `${KPI_COLLECTIONS.assignments}/${assignment.id}`);
   }
-
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(
-    LOCAL_KEYS.assignments,
-    localList.map((a) => (a.id === assignment.id ? updated : a))
-  );
-  notifyLocalListeners('assignments');
-
-  await createKpiNotification(user, {
-    recipientEmail: normalizeEmail(assignment.adminEmail),
-    assignmentId: assignment.id,
-    assignmentTitle: assignment.title,
-    type: 'user_accepted',
-    message: `${assignment.assigneeName} đã tiếp nhận công việc "${assignment.title}".`,
-    priority: assignment.priority,
-    dueDate: assignment.dueDate,
-  });
-
-  return updated;
+  return { ...assignment, status: 'accepted', acceptedAt: now, updatedAt: now };
 }
 
+/**
+ * Staff submits a progress report: updateDoc ONLY (preserves adminEmail, assigneeEmail, tenantAdminEmail)
+ * setting status = 'submitted' + creates a REPORT_SUBMITTED notification to adminEmail.
+ */
 export async function submitKpiProgressReport(
   user: User,
   assignment: KpiAssignment,
   report: KpiProgressReport
 ): Promise<KpiAssignment> {
-  const now = Date.now();
-  const userEmail = normalizeEmail(user.email);
-  const cleanReport = sanitizeReport({ ...report, submittedAt: now })!;
-  const localFullReport: KpiProgressReport = {
-    ...cleanReport,
-    attachments: report.attachments || [],
-  };
-
-  const nextHistory: KpiHistoryLog[] = [
-    ...(assignment.history || []),
-    {
-      id: generateId('log'),
-      action: 'submitted',
-      actorEmail: userEmail,
-      actorName: user.name || assignment.assigneeName,
-      message: `Nộp báo cáo tiến độ (${cleanReport.progressPercent}%): ${cleanReport.reportContent.slice(0, 260)}`,
-      timestamp: now,
-    },
-  ];
-
-  const updated: KpiAssignment = {
-    ...assignment,
-    status: 'submitted',
-    latestReport: localFullReport,
-    history: sanitizeHistory(nextHistory),
-    updatedAt: now,
-  };
-
   assertFirebaseAuthReady(user);
-
-  const existingReports = Array.isArray((assignment as unknown as { reports?: KpiProgressReport[] }).reports)
-    ? ((assignment as unknown as { reports?: KpiProgressReport[] }).reports || [])
-    : assignment.latestReport
-    ? [assignment.latestReport]
-    : [];
+  const now = Date.now();
+  const myEmail = normalizeEmail(user.email);
+  const adminEmail = normalizeEmail(assignment.adminEmail || assignment.tenantAdminEmail);
+  const cleanReport = sanitizeReport({ ...report, submittedAt: now })!;
+  const existingReports = Array.isArray(assignment.reports) ? assignment.reports : [];
   const nextReports = [...existingReports.slice(-19), cleanReport];
 
   const fsPayload = sanitizeFirestoreData({
     status: 'submitted',
-    latestReport: cleanReport,
+    reportContent: cleanReport.reportContent,
+    reportNote: cleanReport.reportNote || cleanReport.reportLinkUrl || '',
+    reportAttachments: cleanReport.attachments,
+    reportSubmittedAt: now,
     reports: nextReports,
-    history: updated.history,
+    latestReport: cleanReport,
     updatedAt: now,
   });
   ensureFirestoreDocUnderLimit(fsPayload);
 
   try {
-    await updateDoc(doc(db, KPI_COLLECTIONS.tasks, assignment.id), fsPayload);
+    await updateDoc(doc(db, KPI_COLLECTIONS.assignments, assignment.id), fsPayload);
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${assignment.id}`, 'update(submit)', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.assignments}/${assignment.id}`, 'update(submit)', err);
+    throwFirestoreSyncError(err, 'update(submit)', `${KPI_COLLECTIONS.assignments}/${assignment.id}`);
   }
 
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(
-    LOCAL_KEYS.assignments,
-    localList.map((a) => (a.id === assignment.id ? updated : a))
-  );
-  notifyLocalListeners('assignments');
-
   await createKpiNotification(user, {
-    recipientEmail: normalizeEmail(assignment.adminEmail),
+    type: 'REPORT_SUBMITTED',
+    adminEmail,
+    userEmail: myEmail,
+    recipientEmail: adminEmail,
+    taskId: assignment.id,
+    taskTitle: assignment.title,
     assignmentId: assignment.id,
     assignmentTitle: assignment.title,
-    type: 'user_submitted',
+    reason: '',
     message: `Cán bộ ${assignment.assigneeName} vừa nộp báo cáo tiến độ (${cleanReport.progressPercent}%) công việc "${assignment.title}".`,
     priority: assignment.priority,
     dueDate: assignment.dueDate,
     attachmentCount: (report.attachments || []).length,
   });
 
-  return updated;
+  return {
+    ...assignment,
+    status: 'submitted',
+    latestReport: cleanReport,
+    reports: nextReports,
+    reportContent: cleanReport.reportContent,
+    reportNote: cleanReport.reportNote,
+    reportAttachments: cleanReport.attachments,
+    reportSubmittedAt: now,
+    updatedAt: now,
+  };
 }
 
+/**
+ * Principal approves or rejects a report.
+ * Rejecting MUST include rejectedReason and sends a TASK_REJECTED notification
+ * with popupDismissed: false so the real-time modal pop-up triggers immediately.
+ */
 export async function reviewKpiAssignment(
   adminUser: User,
   assignment: KpiAssignment,
@@ -2365,13 +1885,16 @@ export async function reviewKpiAssignment(
     kpiScore?: number;
   }
 ): Promise<KpiAssignment> {
-  if (decision.decision === 'rejected' && !decision.rejectionReason?.trim()) {
+  const cleanReason = decision.rejectionReason?.trim() || '';
+  if (decision.decision === 'rejected' && !cleanReason) {
     throw new Error('Vui lòng nhập rõ lý do / nội dung từ chối trước khi gửi phản hồi.');
   }
+  assertFirebaseAuthReady(adminUser);
 
   const now = Date.now();
-  const adminEmail = normalizeEmail(adminUser.email);
-  const adminName = adminUser.name || 'Hiệu trưởng';
+  const myEmail = normalizeEmail(adminUser.email);
+  const staffEmail = normalizeEmail(assignment.assigneeEmail);
+  const adminName = (adminUser.name || 'Hiệu trưởng').slice(0, 200);
   const nextRejectionCount =
     decision.decision === 'rejected'
       ? (assignment.rejectionCount || 0) + 1
@@ -2384,10 +1907,10 @@ export async function reviewKpiAssignment(
 
   const reviewObj = sanitizeReview({
     decision: decision.decision,
-    rejectionReason: decision.rejectionReason?.trim(),
+    rejectionReason: cleanReason || undefined,
     adminNote: decision.adminNote?.trim(),
     kpiScore: scoreValue,
-    reviewedByEmail: adminEmail,
+    reviewedByEmail: myEmail,
     reviewedByName: adminName,
     reviewedAt: now,
   })!;
@@ -2395,283 +1918,246 @@ export async function reviewKpiAssignment(
   const historyMessage =
     decision.decision === 'approved'
       ? `Chấp nhận kết quả (${scoreValue} điểm KPI)${decision.adminNote?.trim() ? ` — Nhận xét: ${decision.adminNote.trim()}` : '.'}`
-      : `Từ chối & yêu cầu làm lại (lần ${nextRejectionCount}) — Lý do: ${decision.rejectionReason?.trim()}`;
+      : `Từ chối báo cáo (lần ${nextRejectionCount}) — Lý do: ${cleanReason}`;
 
-  const nextHistory: KpiHistoryLog[] = [
+  const nextHistory = sanitizeHistory([
     ...(assignment.history || []),
     {
       id: generateId('log'),
       action: decision.decision,
-      actorEmail: adminEmail,
+      actorEmail: myEmail,
       actorName: adminName,
       message: historyMessage,
       timestamp: now,
     },
-  ];
+  ]);
 
-  const updated: KpiAssignment = {
-    ...assignment,
+  const fsPayload = sanitizeFirestoreData({
+    adminEmail: myEmail,
+    tenantAdminEmail: myEmail,
+    assigneeEmail: staffEmail,
     status: decision.decision,
     latestReview: reviewObj,
     rejectionCount: nextRejectionCount,
-    history: sanitizeHistory(nextHistory),
-    updatedAt: now,
-  };
-
-  assertFirebaseAuthReady(adminUser);
-
-  const fsPayload = sanitizeFirestoreData({
-    status: updated.status,
-    latestReview: updated.latestReview,
-    ...(typeof scoreValue === 'number' ? { kpiScore: scoreValue } : {}),
-    rejectionCount: updated.rejectionCount,
-    history: updated.history,
+    history: nextHistory,
+    ...(decision.decision === 'approved'
+      ? { approvedAt: now, kpiScore: scoreValue, rejectedReason: '' }
+      : { rejectedReason: cleanReason, rejectedAt: now, rejectedBy: myEmail }),
     updatedAt: now,
   });
+
   try {
-    await updateDoc(doc(db, KPI_COLLECTIONS.tasks, assignment.id), fsPayload);
+    await updateDoc(doc(db, KPI_COLLECTIONS.assignments, assignment.id), fsPayload);
     clearKpiDiagnosticError();
   } catch (err) {
-    recordKpiDiagnosticError(`${KPI_COLLECTIONS.tasks}/${assignment.id}`, 'update(review)', err);
-    throwFirestoreSyncError(err);
+    recordKpiDiagnosticError(`${KPI_COLLECTIONS.assignments}/${assignment.id}`, 'update(review)', err);
+    throwFirestoreSyncError(err, 'update(review)', `${KPI_COLLECTIONS.assignments}/${assignment.id}`);
   }
 
-  const localList = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  safeLocalSave(
-    LOCAL_KEYS.assignments,
-    localList.map((a) => (a.id === assignment.id ? updated : a))
-  );
-  notifyLocalListeners('assignments');
-
   await createKpiNotification(adminUser, {
-    recipientEmail: normalizeEmail(assignment.assigneeEmail),
+    type: decision.decision === 'approved' ? 'TASK_APPROVED' : 'TASK_REJECTED',
+    adminEmail: myEmail,
+    tenantAdminEmail: myEmail,
+    userEmail: staffEmail,
+    recipientEmail: staffEmail,
+    taskId: assignment.id,
+    taskTitle: assignment.title,
     assignmentId: assignment.id,
     assignmentTitle: assignment.title,
-    type: decision.decision === 'approved' ? 'admin_approved' : 'admin_rejected',
+    reason: decision.decision === 'rejected' ? cleanReason : '',
+    rejectionReason: decision.decision === 'rejected' ? cleanReason : undefined,
+    kpiScore: scoreValue,
     message:
       decision.decision === 'approved'
         ? `Hiệu trưởng đã chấp nhận kết quả công việc "${assignment.title}" (${scoreValue}/100 điểm KPI).`
-        : `Hiệu trưởng đã từ chối kết quả công việc "${assignment.title}" và yêu cầu làm lại.`,
-    rejectionReason: decision.decision === 'rejected' ? decision.rejectionReason?.trim() : undefined,
-    kpiScore: scoreValue,
+        : `Báo cáo công việc "${assignment.title}" bị từ chối. Lý do: ${cleanReason}`,
     priority: assignment.priority,
     dueDate: assignment.dueDate,
   });
 
-  return updated;
+  return {
+    ...assignment,
+    status: decision.decision,
+    latestReview: reviewObj,
+    rejectionCount: nextRejectionCount,
+    history: nextHistory,
+    rejectedReason: decision.decision === 'rejected' ? cleanReason : undefined,
+    kpiScore: scoreValue,
+    updatedAt: now,
+  };
 }
 
+/**
+ * Subscribe strictly matching firestore.rules allow list:
+ * - admin: where('adminEmail', '==', myEmail)
+ * - user: where('assigneeEmail', '==', myEmail)
+ */
 export function subscribeKpiAssignments(
   user: User,
   isAdmin: boolean,
+  _myAdminEmail: string | undefined,
   onData: (assignments: KpiAssignment[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const cleanEmail = normalizeEmail(user.email);
-  const isSysAdmin = isSystemAdminEmail(cleanEmail);
-
-  const sortAssignments = (list: KpiAssignment[]) =>
-    [...list].sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
-
-  const filterForRole = (list: KpiAssignment[]) => {
-    if (isSysAdmin) return list;
-    if (isAdmin) {
-      return list.filter(
-        (x) =>
-          normalizeEmail(x.adminEmail) === cleanEmail ||
-          normalizeEmail(x.tenantAdminEmail) === cleanEmail
-      );
-    }
-    return list.filter((x) => normalizeEmail(x.assigneeEmail) === cleanEmail);
-  };
-
-  if (canSyncKpiWithFirestore(user)) {
-    const colRef = collection(db, KPI_COLLECTIONS.tasks);
-    const q = isSysAdmin
-      ? query(colRef, limit(200))
-      : isAdmin
-      ? query(colRef, where('assignerEmail', '==', cleanEmail), limit(200))
-      : query(colRef, where('assigneeEmail', '==', cleanEmail), limit(200));
-    const diagPath = isSysAdmin
-      ? KPI_COLLECTIONS.tasks
-      : isAdmin
-      ? `${KPI_COLLECTIONS.tasks}?assignerEmail==${cleanEmail}`
-      : `${KPI_COLLECTIONS.tasks}?assigneeEmail==${cleanEmail}`;
-
-    return onSnapshot(
-      q,
-      (snap) => {
-        const remote: KpiAssignment[] = [];
-        snap.forEach((d) =>
-          remote.push(mapTaskDocToAssignment(d.id, d.data() as Record<string, unknown>))
-        );
-        const local = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-        const merged = mergeLocalAttachmentDataUrls(remote, local);
-        const sorted = sortAssignments(filterForRole(merged));
-        if (isSysAdmin) {
-          safeLocalSave(LOCAL_KEYS.assignments, sorted);
-        } else {
-          const others = local.filter((x) =>
-            isAdmin
-              ? normalizeEmail(x.adminEmail) !== cleanEmail && normalizeEmail(x.tenantAdminEmail) !== cleanEmail
-              : normalizeEmail(x.assigneeEmail) !== cleanEmail
-          );
-          safeLocalSave(LOCAL_KEYS.assignments, sortAssignments([...sorted, ...others]));
-        }
-        onData(sorted);
-      },
-      (err) => {
-        recordKpiDiagnosticError(diagPath, 'list(snapshot)', err);
-        console.warn('Lỗi đồng bộ công việc KPI:', err);
-        onError?.(err);
-      }
-    );
+  if (isSystemAdminEmail(cleanEmail) || !canSyncKpiWithFirestore(user)) {
+    onData([]);
+    return () => {};
   }
 
-  onData([]);
-  return () => {};
+  const colRef = collection(db, KPI_COLLECTIONS.assignments);
+  const q = isAdmin
+    ? query(colRef, where('adminEmail', '==', cleanEmail))
+    : query(colRef, where('assigneeEmail', '==', cleanEmail));
+
+  const diagPath = isAdmin
+    ? `${KPI_COLLECTIONS.assignments}?adminEmail==${cleanEmail}`
+    : `${KPI_COLLECTIONS.assignments}?assigneeEmail==${cleanEmail}`;
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: KpiAssignment[] = [];
+      snap.forEach((d) => {
+        list.push(mapTaskDocToAssignment(d.id, d.data() as Record<string, unknown>));
+      });
+      list.sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+      onData(list);
+    },
+    (err) => {
+      recordKpiDiagnosticError(diagPath, 'list(snapshot)', err);
+      onError?.(err);
+    }
+  );
 }
 
-// ==================== NOTIFICATIONS ====================
+// ==================== NOTIFICATIONS (kpi_notifications) ====================
 
 export async function createKpiNotification(
   sender: User,
-  input: Omit<KpiNotification, 'id' | 'senderEmail' | 'senderName' | 'isRead' | 'createdAt'>
+  input: Omit<KpiNotification, 'id' | 'senderEmail' | 'senderName' | 'isRead' | 'createdAt' | 'popupDismissed' | 'readAt'>
 ): Promise<KpiNotification> {
   const now = Date.now();
+  const senderEmail = normalizeEmail(sender.email);
+  const taskId = input.taskId || input.assignmentId;
+  const taskTitle = String(input.taskTitle || input.assignmentTitle || '').slice(0, 512);
+  const reason = String(input.reason || input.rejectionReason || '').slice(0, 4000);
+
   const notif: KpiNotification = {
     id: generateId('ntf'),
-    recipientEmail: normalizeEmail(input.recipientEmail),
-    senderEmail: normalizeEmail(sender.email),
-    senderName: (sender.name || 'MY WORK').slice(0, 200),
-    tenantAdminEmail: input.tenantAdminEmail ? normalizeEmail(input.tenantAdminEmail) : undefined,
-    assignmentId: input.assignmentId,
-    assignmentTitle: String(input.assignmentTitle || '').slice(0, 512),
-    batchId: input.batchId || undefined,
     type: input.type,
+    adminEmail: normalizeEmail(input.adminEmail || input.tenantAdminEmail),
+    userEmail: normalizeEmail(input.userEmail),
+    senderEmail,
+    senderName: (sender.name || 'MY WORK').slice(0, 200),
+    recipientEmail: normalizeEmail(input.recipientEmail),
+    taskId,
+    taskTitle,
+    reason,
+    assignmentId: taskId,
+    assignmentTitle: taskTitle,
+    tenantAdminEmail: normalizeEmail(input.adminEmail || input.tenantAdminEmail) || undefined,
+    batchId: input.batchId || undefined,
     message: String(input.message || '').slice(0, 1000),
     priority: input.priority,
     dueDate: input.dueDate?.slice(0, 32),
     attachmentCount:
       typeof input.attachmentCount === 'number' ? Math.max(0, Math.round(input.attachmentCount)) : undefined,
-    rejectionReason: input.rejectionReason ? String(input.rejectionReason).slice(0, 2000) : undefined,
+    rejectionReason: reason || undefined,
     kpiScore:
       typeof input.kpiScore === 'number' ? Math.max(0, Math.min(100, Math.round(input.kpiScore))) : undefined,
     isRead: false,
+    popupDismissed: false,
+    readAt: null,
     createdAt: now,
   };
 
-  const localList = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  safeLocalSave(LOCAL_KEYS.notifications, [notif, ...localList].slice(0, 200));
-  notifyLocalListeners('notifications');
-
-  if (canSyncKpiWithFirestore(sender)) {
+  if (canSyncKpiWithFirestore(sender) && !isSystemAdminEmail(senderEmail)) {
     try {
-      await setDoc(doc(db, 'kpi_notifications', notif.id), sanitizeFirestoreData(notif));
+      await setDoc(doc(db, KPI_COLLECTIONS.notifications, notif.id), sanitizeFirestoreData(notif));
     } catch (err) {
-      // Do not crash primary workflow if notification creation fails
       console.warn('Không thể ghi thông báo KPI lên Firestore:', err);
     }
   }
   return notif;
 }
 
+/**
+ * Marks a notification read and dismissed using strictly ['isRead', 'popupDismissed', 'readAt']
+ * to match Firestore Security Rules verbatim.
+ */
 export async function markKpiNotificationRead(user: User, notificationId: string): Promise<void> {
-  const localList = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  safeLocalSave(
-    LOCAL_KEYS.notifications,
-    localList.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
-  );
-  notifyLocalListeners('notifications');
-
-  if (canSyncKpiWithFirestore(user)) {
-    try {
-      await updateDoc(doc(db, 'kpi_notifications', notificationId), { isRead: true });
-    } catch (err) {
-      console.warn('Không thể cập nhật trạng thái đã đọc thông báo:', err);
-    }
+  if (!canSyncKpiWithFirestore(user) || isSystemAdminEmail(user.email)) return;
+  try {
+    await updateDoc(doc(db, KPI_COLLECTIONS.notifications, notificationId), {
+      isRead: true,
+      popupDismissed: true,
+      readAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Không thể cập nhật trạng thái đã đọc thông báo:', err);
   }
+}
+
+export async function dismissKpiNotificationPopup(user: User, notificationId: string): Promise<void> {
+  return markKpiNotificationRead(user, notificationId);
 }
 
 export async function markAllKpiNotificationsRead(
   user: User,
   notifications: KpiNotification[]
 ): Promise<void> {
-  const unread = notifications.filter((n) => !n.isRead);
-  if (unread.length === 0) return;
-
-  const ids = new Set(unread.map((n) => n.id));
-  const localList = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  safeLocalSave(
-    LOCAL_KEYS.notifications,
-    localList.map((n) => (ids.has(n.id) ? { ...n, isRead: true } : n))
-  );
-  notifyLocalListeners('notifications');
-
-  if (canSyncKpiWithFirestore(user)) {
-    await Promise.allSettled(
-      unread.map((n) => updateDoc(doc(db, 'kpi_notifications', n.id), { isRead: true }))
-    );
-  }
+  const unread = notifications.filter((n) => !n.isRead || !n.popupDismissed);
+  if (unread.length === 0 || !canSyncKpiWithFirestore(user) || isSystemAdminEmail(user.email)) return;
+  await Promise.allSettled(unread.map((n) => markKpiNotificationRead(user, n.id)));
 }
 
 export async function deleteKpiNotification(user: User, notificationId: string): Promise<void> {
-  const localList = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  safeLocalSave(
-    LOCAL_KEYS.notifications,
-    localList.filter((n) => n.id !== notificationId)
-  );
-  notifyLocalListeners('notifications');
-
-  if (canSyncKpiWithFirestore(user)) {
-    try {
-      await deleteDoc(doc(db, 'kpi_notifications', notificationId));
-    } catch (err) {
-      console.warn('Không thể xóa thông báo KPI:', err);
-    }
+  if (!canSyncKpiWithFirestore(user) || isSystemAdminEmail(user.email)) return;
+  try {
+    await deleteDoc(doc(db, KPI_COLLECTIONS.notifications, notificationId));
+  } catch (err) {
+    console.warn('Không thể xóa thông báo KPI:', err);
   }
 }
 
+/**
+ * Subscribe strictly matching firestore.rules allow list:
+ * Both admin and user query where('recipientEmail', '==', myEmail).
+ */
 export function subscribeKpiNotifications(
   user: User,
+  _isAdmin: boolean,
+  _myAdminEmail: string | undefined,
   onData: (notifications: KpiNotification[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const cleanEmail = normalizeEmail(user.email);
-  if (!cleanEmail) {
+  if (!cleanEmail || isSystemAdminEmail(cleanEmail) || !canSyncKpiWithFirestore(user)) {
     onData([]);
     return () => {};
   }
 
-  const sortFn = (list: KpiNotification[]) =>
-    [...list].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const q = query(
+    collection(db, KPI_COLLECTIONS.notifications),
+    where('recipientEmail', '==', cleanEmail)
+  );
 
-  if (canSyncKpiWithFirestore(user)) {
-    const q = query(
-      collection(db, 'kpi_notifications'),
-      where('recipientEmail', '==', cleanEmail),
-      limit(100)
-    );
-    return onSnapshot(
-      q,
-      (snap) => {
-        const list: KpiNotification[] = [];
-        snap.forEach((d) => list.push(d.data() as KpiNotification));
-        const sorted = sortFn(list);
-        const local = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-        const others = local.filter((n) => normalizeEmail(n.recipientEmail) !== cleanEmail);
-        safeLocalSave(LOCAL_KEYS.notifications, sortFn([...sorted, ...others]).slice(0, 200));
-        onData(sorted);
-      },
-      (err) => {
-        console.warn('[KPI Sync Warning] notifications:', err);
-        onError?.(err);
-      }
-    );
-  }
-
-  onData([]);
-  return () => {};
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: KpiNotification[] = [];
+      snap.forEach((d) => {
+        list.push(mapNotificationDoc(d.id, d.data() as Record<string, unknown>));
+      });
+      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      onData(list);
+    },
+    (err) => {
+      recordKpiDiagnosticError(`${KPI_COLLECTIONS.notifications}?recipientEmail==${cleanEmail}`, 'list(snapshot)', err);
+      onError?.(err);
+    }
+  );
 }
 
 // ==================== ATTACHMENT DOWNLOAD / PREVIEW ====================
@@ -2723,473 +2209,170 @@ export function downloadKpiAttachment(att: KpiAttachment): void {
   }
 }
 
-export async function checkIfAnyKpiAccountExists(user: User): Promise<boolean> {
-  if (!canSyncKpiWithFirestore(user)) {
-    const local = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-    return local.length > 0;
-  }
-  try {
-    const snap = await getDocs(query(collection(db, KPI_COLLECTIONS.principals), limit(1)));
-    return !snap.empty;
-  } catch {
-    // Non-admin receives permission-denied on list, which indicates collection is secured/initialized
-    return true;
-  }
-}
-
-// ==================== SYSTEM ADMIN: REVOKED & IRREVERSIBLE PURGE ====================
+// ==================== REVOKED ADMINS LOOKUP (single GET allowed for signed-in users) ====================
 
 export async function checkIfEmailRevoked(
   user: User,
   email: string
 ): Promise<RevokedAccountRecord | null> {
   const cleanEmail = normalizeEmail(email);
-  if (!isValidGmailAddress(cleanEmail)) return null;
-
-  if (canSyncKpiWithFirestore(user)) {
-    try {
-      const snap = await getDoc(doc(db, 'revoked_admins', cleanEmail));
-      if (snap.exists()) {
-        return snap.data() as RevokedAccountRecord;
-      }
-      return null;
-    } catch {
-      // Fallback to local cache check only when offline / permission denied
-    }
+  if (!cleanEmail || isSystemAdminEmail(cleanEmail) || !canSyncKpiWithFirestore(user)) {
+    return null;
   }
-  const local = safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, []);
-  return local.find((r) => normalizeEmail(r.email) === cleanEmail) || null;
+  try {
+    const snap = await getDoc(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail));
+    if (!snap.exists()) return null;
+    const raw = snap.data() as Record<string, unknown>;
+    return {
+      id: snap.id,
+      email: cleanEmail,
+      action: raw.action === 'deleted' ? 'deleted' : 'locked',
+      revokedBySystemAdmin: String(raw.revokedBySystemAdmin || PRIMARY_SYSTEM_ADMIN_EMAIL),
+      reason: raw.reason ? String(raw.reason) : undefined,
+      revokedAt: toTimestampMs(raw.revokedAt, Date.now()),
+      purgedSummary: {
+        deletedUsers: 0,
+        deletedAssignments: 0,
+        deletedNotifications: 0,
+        deletedPersonalTasks: 0,
+        deletedOfficialDocs: 0,
+        deletedActivities: 0,
+      },
+    };
+  } catch (err) {
+    logKpiPermissionDiagnostic(
+      'check-revoked-warning',
+      { path: `${KPI_COLLECTIONS.revokedAdmins}/${cleanEmail}`, code: extractFirestoreErrorCode(err) },
+      'warn'
+    );
+    return null;
+  }
 }
 
 export function subscribeRevokedAccount(
   user: User,
-  email: string,
+  targetEmail: string,
   onRevoked: (record: RevokedAccountRecord) => void
 ): Unsubscribe {
-  const cleanEmail = normalizeEmail(email);
-  if (!isValidGmailAddress(cleanEmail)) return () => {};
-
-  if (canSyncKpiWithFirestore(user)) {
-    return onSnapshot(
-      doc(db, 'revoked_admins', cleanEmail),
-      (snap) => {
-        if (snap.exists()) {
-          onRevoked(snap.data() as RevokedAccountRecord);
-        }
-      },
-      () => {
-        // Ignore transient permission errors
-      }
-    );
+  const cleanEmail = normalizeEmail(targetEmail);
+  if (!cleanEmail || isSystemAdminEmail(cleanEmail) || !canSyncKpiWithFirestore(user)) {
+    return () => {};
   }
-  const emitLocal = () => {
-    const local = safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, []);
-    const found = local.find((r) => normalizeEmail(r.email) === cleanEmail);
-    if (found) onRevoked(found);
-  };
-  emitLocal();
-  listeners.revokedAdmins.add(emitLocal);
-  return () => {
-    listeners.revokedAdmins.delete(emitLocal);
-  };
-}
-
-export function subscribeRevokedAdmins(
-  user: User,
-  onData: (records: RevokedAccountRecord[]) => void,
-  onError?: (err: unknown) => void
-): Unsubscribe {
-  const sortFn = (list: RevokedAccountRecord[]) =>
-    [...list].sort((a, b) => (b.revokedAt || 0) - (a.revokedAt || 0));
-
-  if (canSyncKpiWithFirestore(user) && isSystemAdminEmail(user.email)) {
-    const q = query(collection(db, 'revoked_admins'), limit(200));
-    return onSnapshot(
-      q,
-      (snap) => {
-        const list: RevokedAccountRecord[] = [];
-        snap.forEach((d) => list.push(d.data() as RevokedAccountRecord));
-        const sorted = sortFn(list);
-        safeLocalSave(LOCAL_KEYS.revokedAdmins, sorted);
-        onData(sorted);
-      },
-      (err) => {
-        console.warn('[KPI Sync Warning] revoked_admins:', err);
-        onError?.(err);
-        onData(sortFn(safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, [])));
-      }
-    );
-  }
-
-  const emitLocal = () => {
-    onData(sortFn(safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, [])));
-  };
-  emitLocal();
-  listeners.revokedAdmins.add(emitLocal);
-  return () => {
-    listeners.revokedAdmins.delete(emitLocal);
-  };
-}
-
-export function toAdminManagedAccount(acc: KpiAccount): AdminManagedAccount {
-  return {
-    id: acc.id,
-    email: acc.email,
-    fullName: acc.fullName,
-    schoolName: acc.schoolName || acc.department || 'Chưa cập nhật đơn vị',
-    phone: acc.phone,
-    position: acc.position || 'Hiệu trưởng',
-    department: acc.department,
-    role: 'admin',
-    status: 'active',
-    userUid: acc.userUid,
-    createdBySystemAdmin: acc.createdByEmail,
-    createdAt: acc.createdAt,
-    updatedAt: acc.updatedAt,
-    lastLoginAt: acc.lastLoginAt,
-  };
-}
-
-export async function createOrUpdateAdminBySystemAdmin(
-  sysAdmin: User,
-  input: {
-    email: string;
-    fullName: string;
-    schoolName: string;
-    phone?: string;
-    position?: string;
-    department?: string;
-  },
-  isNew: boolean
-): Promise<KpiAccount> {
-  if (!isSystemAdminEmail(sysAdmin.email)) {
-    throw new Error('Chỉ Chủ sở hữu / Admin hệ thống mới có quyền cấp hoặc chỉnh sửa tài khoản Hiệu trưởng.');
-  }
-  const cleanEmail = normalizeEmail(input.email);
-  if (!isValidGmailAddress(cleanEmail)) {
-    throw new Error('Địa chỉ Gmail không hợp lệ.');
-  }
-  if (isNew && isSystemAdminEmail(cleanEmail)) {
-    throw new Error(
-      `Không thể thêm trùng tài khoản Chủ sở hữu hệ thống (${cleanEmail}). Tài khoản này đã có toàn quyền tối cao.`
-    );
-  }
-  if (!input.fullName.trim()) {
-    throw new Error('Vui lòng nhập Họ tên Hiệu trưởng.');
-  }
-  if (!input.schoolName.trim()) {
-    throw new Error('Vui lòng nhập Tên nhà trường / đơn vị.');
-  }
-
-  // If System Admin explicitly re-provisions a previously revoked Gmail, remove it from revoked_admins first
-  if (isNew) {
-    const localRevoked = safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, []);
-    if (localRevoked.some((r) => normalizeEmail(r.email) === cleanEmail)) {
-      safeLocalSave(
-        LOCAL_KEYS.revokedAdmins,
-        localRevoked.filter((r) => normalizeEmail(r.email) !== cleanEmail)
-      );
-      notifyLocalListeners('revokedAdmins');
-    }
-    if (canSyncKpiWithFirestore(sysAdmin)) {
-      try {
-        await deleteDoc(doc(db, 'revoked_admins', cleanEmail));
-      } catch {
-        // ignore if doc doesn't exist
-      }
-    }
-  }
-
-  return saveKpiAccount(
-    sysAdmin,
-    {
-      email: cleanEmail,
-      fullName: input.fullName.trim(),
-      schoolName: input.schoolName.trim(),
-      phone: input.phone?.trim() || undefined,
-      position: input.position?.trim() || 'Hiệu trưởng',
-      department: input.department?.trim() || input.schoolName.trim(),
-      role: 'admin',
-      isActive: true,
-      tenantAdminEmail: cleanEmail,
+  return onSnapshot(
+    doc(db, KPI_COLLECTIONS.revokedAdmins, cleanEmail),
+    (snap) => {
+      if (!snap.exists()) return;
+      const raw = snap.data() as Record<string, unknown>;
+      onRevoked({
+        id: snap.id,
+        email: cleanEmail,
+        action: raw.action === 'deleted' ? 'deleted' : 'locked',
+        revokedBySystemAdmin: String(raw.revokedBySystemAdmin || PRIMARY_SYSTEM_ADMIN_EMAIL),
+        reason: raw.reason ? String(raw.reason) : undefined,
+        revokedAt: toTimestampMs(raw.revokedAt, Date.now()),
+        purgedSummary: {
+          deletedUsers: 0,
+          deletedAssignments: 0,
+          deletedNotifications: 0,
+          deletedPersonalTasks: 0,
+          deletedOfficialDocs: 0,
+          deletedActivities: 0,
+        },
+      });
     },
-    isNew
+    (err) => {
+      logKpiPermissionDiagnostic(
+        'revoked-snapshot-warning',
+        { path: `${KPI_COLLECTIONS.revokedAdmins}/${cleanEmail}`, code: extractFirestoreErrorCode(err) },
+        'warn'
+      );
+    }
   );
 }
 
-/**
- * Irreversible Hard-Delete Purge:
- * When System Admin locks or deletes a Principal (Admin) account:
- * 1) Writes `revoked_admins/{targetAdminEmail}` immediately to block login in real time.
- * 2) Chunked writeBatch (400 docs/batch) permanently deletes ALL data across:
- *    - kpi_accounts (Admin + managed Users)
- *    - kpi_assignments
- *    - kpi_notifications
- *    - tasks (matching userEmail or userId == adminUid)
- *    - official_documents (matching userEmail or userId == adminUid)
- *    - user_activities (matching userEmail or userId == adminUid)
- * 3) Updates `revoked_admins/{targetAdminEmail}.purgedSummary` with exact deletion counts.
- */
+export function subscribeRevokedAdmins(
+  sysAdmin: User,
+  onData: (records: RevokedAccountRecord[]) => void
+): Unsubscribe {
+  if (!isSystemAdminEmail(sysAdmin.email) || !canSyncKpiWithFirestore(sysAdmin)) {
+    onData([]);
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, KPI_COLLECTIONS.revokedAdmins),
+    (snap) => {
+      const list: RevokedAccountRecord[] = [];
+      snap.forEach((d) => {
+        const raw = d.data() as Record<string, unknown>;
+        list.push({
+          id: d.id,
+          email: normalizeEmail(String(raw.email || d.id)),
+          action: raw.action === 'deleted' ? 'deleted' : 'locked',
+          revokedBySystemAdmin: String(raw.revokedBySystemAdmin || PRIMARY_SYSTEM_ADMIN_EMAIL),
+          reason: raw.reason ? String(raw.reason) : undefined,
+          revokedAt: toTimestampMs(raw.revokedAt, Date.now()),
+          purgedSummary: {
+            deletedUsers: 0,
+            deletedAssignments: 0,
+            deletedNotifications: 0,
+            deletedPersonalTasks: 0,
+            deletedOfficialDocs: 0,
+            deletedActivities: 0,
+          },
+        });
+      });
+      onData(list);
+    },
+    () => onData([])
+  );
+}
+
+export async function checkIfAnyKpiAccountExists(_user: User): Promise<boolean> {
+  return true;
+}
+
 export async function purgeAndRevokeAdminAccount(
   sysAdmin: User,
   targetAdminEmail: string,
   action: 'locked' | 'deleted',
-  reason?: string,
-  onProgress?: (msg: string) => void
+  reason?: string
 ): Promise<RevokedAccountRecord> {
-  if (!isSystemAdminEmail(sysAdmin.email)) {
-    throw new Error('Chỉ Chủ sở hữu / Admin hệ thống mới có quyền khóa hoặc xóa vĩnh viễn tài khoản Admin.');
-  }
-
   const cleanTarget = normalizeEmail(targetAdminEmail);
-  if (!isValidGmailAddress(cleanTarget)) {
-    throw new Error('Email Admin cần xử lý không hợp lệ.');
+  assertFirebaseAuthReady(sysAdmin);
+  if (action === 'deleted') {
+    await deletePrincipalBySystemAdmin(sysAdmin, cleanTarget);
+  } else {
+    await togglePrincipalActiveBySystemAdmin(
+      sysAdmin,
+      {
+        id: cleanTarget,
+        email: cleanTarget,
+        fullName: cleanTarget,
+        role: 'admin',
+        isActive: false,
+        createdByEmail: PRIMARY_SYSTEM_ADMIN_EMAIL,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      false
+    );
   }
-  if (isSystemAdminEmail(cleanTarget)) {
-    throw new Error('Không thể tự khóa hoặc xóa tài khoản Chủ sở hữu hệ thống.');
-  }
-
-  const now = Date.now();
-  const purgedSummary = {
-    deletedUsers: 0,
-    deletedAssignments: 0,
-    deletedNotifications: 0,
-    deletedPersonalTasks: 0,
-    deletedOfficialDocs: 0,
-    deletedActivities: 0,
-  };
-
-  let targetFullName = '';
-  let targetSchoolName = '';
-  let targetAdminUid = '';
-
-  const localAccounts = safeLocalRead<KpiAccount[]>(LOCAL_KEYS.accounts, []);
-  const localAdmin = localAccounts.find((a) => normalizeEmail(a.email) === cleanTarget);
-  if (localAdmin) {
-    targetFullName = localAdmin.fullName;
-    targetSchoolName = localAdmin.schoolName || localAdmin.department || '';
-    targetAdminUid = localAdmin.userUid || '';
-  }
-
-  const initialRecord: RevokedAccountRecord = {
+  const rec: RevokedAccountRecord = {
     id: cleanTarget,
     email: cleanTarget,
-    fullName: targetFullName || cleanTarget,
-    schoolName: targetSchoolName || undefined,
     action,
-    revokedBySystemAdmin: normalizeEmail(sysAdmin.email),
-    reason: reason?.trim().slice(0, 500) || (action === 'locked' ? 'Bị khóa vĩnh viễn bởi Admin hệ thống' : 'Bị xóa vĩnh viễn bởi Admin hệ thống'),
-    revokedAt: now,
-    purgedSummary,
+    revokedBySystemAdmin: PRIMARY_SYSTEM_ADMIN_EMAIL,
+    reason,
+    revokedAt: Date.now(),
+    purgedSummary: {
+      deletedUsers: 0,
+      deletedAssignments: 0,
+      deletedNotifications: 0,
+      deletedPersonalTasks: 0,
+      deletedOfficialDocs: 0,
+      deletedActivities: 0,
+    },
   };
-
-  if (canSyncKpiWithFirestore(sysAdmin)) {
-    onProgress?.('Đang thu hồi quyền đăng nhập tức thì...');
-    try {
-      const principalSnap = await getDoc(doc(db, KPI_COLLECTIONS.principals, cleanTarget));
-      if (principalSnap.exists()) {
-        const d = mapPrincipalDocToAccount(principalSnap.id, principalSnap.data() as Record<string, unknown>);
-        targetFullName = d.fullName || targetFullName;
-        targetSchoolName = d.schoolName || d.department || targetSchoolName;
-        targetAdminUid = d.userUid || targetAdminUid;
-        initialRecord.fullName = targetFullName || cleanTarget;
-        initialRecord.schoolName = targetSchoolName || undefined;
-      } else {
-        const adminSnap = await getDoc(doc(db, KPI_COLLECTIONS.legacyAccounts, cleanTarget));
-        if (adminSnap.exists()) {
-          const d = adminSnap.data() as KpiAccount;
-          targetFullName = d.fullName || targetFullName;
-          targetSchoolName = d.schoolName || d.department || targetSchoolName;
-          targetAdminUid = d.userUid || targetAdminUid;
-          initialRecord.fullName = targetFullName || cleanTarget;
-          initialRecord.schoolName = targetSchoolName || undefined;
-        }
-      }
-    } catch {
-      // proceed with revocation
-    }
-
-    // Step 1: Write revoked_admins immediately so online clients self-wipe & sign out
-    try {
-      await setDoc(doc(db, 'revoked_admins', cleanTarget), sanitizeFirestoreData(initialRecord));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `revoked_admins/${cleanTarget}`);
-    }
-
-    // Helper: Collect unique DocumentReferences from multiple queries safely
-    const collectDocs = async (
-      colName: string,
-      queries: Array<{ field: string; value: string }>
-    ): Promise<DocumentReference[]> => {
-      const seen = new Map<string, DocumentReference>();
-      for (const qSpec of queries) {
-        if (!qSpec.value) continue;
-        try {
-          const snap = await getDocs(
-            query(collection(db, colName), where(qSpec.field, '==', qSpec.value), limit(500))
-          );
-          snap.forEach((docSnap) => {
-            seen.set(docSnap.ref.path, docSnap.ref);
-          });
-        } catch (err) {
-          console.warn(`Không thể truy vấn ${colName} (${qSpec.field}):`, err);
-        }
-      }
-      return Array.from(seen.values());
-    };
-
-    const deleteRefsInChunks = async (refs: DocumentReference[]): Promise<number> => {
-      if (refs.length === 0) return 0;
-      let count = 0;
-      const CHUNK = 400;
-      for (let i = 0; i < refs.length; i += CHUNK) {
-        const slice = refs.slice(i, i + CHUNK);
-        const batch = writeBatch(db);
-        slice.forEach((ref) => batch.delete(ref));
-        await batch.commit();
-        count += slice.length;
-      }
-      return count;
-    };
-
-    // Step 2: kpi_principals, kpi_staff & legacy kpi_accounts (Admin + managed users)
-    onProgress?.('Đang xóa vĩnh viễn tài khoản Hiệu trưởng & nhân sự thuộc quyền...');
-    const staffRefs = await collectDocs(KPI_COLLECTIONS.staff, [
-      { field: 'principalEmail', value: cleanTarget },
-      { field: 'createdByEmail', value: cleanTarget },
-    ]);
-    const legacyAccountRefs = await collectDocs(KPI_COLLECTIONS.legacyAccounts, [
-      { field: 'tenantAdminEmail', value: cleanTarget },
-      { field: 'createdByEmail', value: cleanTarget },
-    ]);
-    const allAccountRefsMap = new Map<string, DocumentReference>();
-    allAccountRefsMap.set(doc(db, KPI_COLLECTIONS.principals, cleanTarget).path, doc(db, KPI_COLLECTIONS.principals, cleanTarget));
-    allAccountRefsMap.set(doc(db, KPI_COLLECTIONS.legacyAccounts, cleanTarget).path, doc(db, KPI_COLLECTIONS.legacyAccounts, cleanTarget));
-    const managedUserEmailsSet = new Set<string>();
-    for (const ref of [...staffRefs, ...legacyAccountRefs]) {
-      allAccountRefsMap.set(ref.path, ref);
-      const id = ref.id.toLowerCase();
-      if (id !== cleanTarget && isValidGmailAddress(id)) {
-        managedUserEmailsSet.add(id);
-      }
-    }
-    const managedUserEmails = Array.from(managedUserEmailsSet);
-    await deleteRefsInChunks(Array.from(allAccountRefsMap.values()));
-    purgedSummary.deletedUsers = managedUserEmails.length;
-
-    // Step 3: kpi_tasks & legacy kpi_assignments
-    onProgress?.('Đang xóa sạch toàn bộ công việc giao & báo cáo KPI...');
-    const unifiedTaskRefs = await collectDocs(KPI_COLLECTIONS.tasks, [
-      { field: 'assignerEmail', value: cleanTarget },
-      { field: 'adminEmail', value: cleanTarget },
-      { field: 'tenantAdminEmail', value: cleanTarget },
-    ]);
-    const legacyAssignRefs = await collectDocs(KPI_COLLECTIONS.legacyAssignments, [
-      { field: 'adminEmail', value: cleanTarget },
-      { field: 'tenantAdminEmail', value: cleanTarget },
-    ]);
-    purgedSummary.deletedAssignments = await deleteRefsInChunks([...unifiedTaskRefs, ...legacyAssignRefs]);
-
-    // Step 4: kpi_notifications
-    onProgress?.('Đang xóa sạch toàn bộ thông báo pop-up KPI...');
-    const notifQueries: Array<{ field: string; value: string }> = [
-      { field: 'tenantAdminEmail', value: cleanTarget },
-      { field: 'senderEmail', value: cleanTarget },
-      { field: 'recipientEmail', value: cleanTarget },
-    ];
-    for (const uEmail of managedUserEmails.slice(0, 40)) {
-      notifQueries.push({ field: 'recipientEmail', value: uEmail });
-      notifQueries.push({ field: 'senderEmail', value: uEmail });
-    }
-    const notifRefs = await collectDocs('kpi_notifications', notifQueries);
-    purgedSummary.deletedNotifications = await deleteRefsInChunks(notifRefs);
-
-    // Step 5: Personal tasks, official_documents, user_activities of Admin
-    onProgress?.('Đang xóa sạch công việc cá nhân, văn bản & nhật ký của tài khoản...');
-    const personalQueries: Array<{ field: string; value: string }> = [
-      { field: 'userEmail', value: cleanTarget },
-    ];
-    if (targetAdminUid) {
-      personalQueries.push({ field: 'userId', value: targetAdminUid });
-    }
-    const taskRefs = await collectDocs('tasks', personalQueries);
-    purgedSummary.deletedPersonalTasks = await deleteRefsInChunks(taskRefs);
-
-    const docRefs = await collectDocs('official_documents', personalQueries);
-    purgedSummary.deletedOfficialDocs = await deleteRefsInChunks(docRefs);
-
-    const actRefs = await collectDocs('user_activities', personalQueries);
-    purgedSummary.deletedActivities = await deleteRefsInChunks(actRefs);
-
-    // Step 6: Update final purged summary counts
-    initialRecord.purgedSummary = purgedSummary;
-    try {
-      await setDoc(doc(db, 'revoked_admins', cleanTarget), sanitizeFirestoreData(initialRecord));
-    } catch {
-      // summary update failure must not undo completed purge
-    }
-  }
-
-  // Local mirror cleanup
-  const keptAccounts = localAccounts.filter(
-    (a) =>
-      normalizeEmail(a.email) !== cleanTarget &&
-      normalizeEmail(a.tenantAdminEmail) !== cleanTarget &&
-      normalizeEmail(a.createdByEmail) !== cleanTarget
-  );
-  if (!canSyncKpiWithFirestore(sysAdmin)) {
-    purgedSummary.deletedUsers = Math.max(0, localAccounts.length - keptAccounts.length - (localAdmin ? 1 : 0));
-  }
-  safeLocalSave(LOCAL_KEYS.accounts, keptAccounts);
-
-  const localAssignments = safeLocalRead<KpiAssignment[]>(LOCAL_KEYS.assignments, []);
-  const keptAssignments = localAssignments.filter(
-    (a) =>
-      normalizeEmail(a.adminEmail) !== cleanTarget &&
-      normalizeEmail(a.tenantAdminEmail) !== cleanTarget
-  );
-  if (!canSyncKpiWithFirestore(sysAdmin)) {
-    purgedSummary.deletedAssignments = localAssignments.length - keptAssignments.length;
-  }
-  safeLocalSave(LOCAL_KEYS.assignments, keptAssignments);
-
-  const localNotifs = safeLocalRead<KpiNotification[]>(LOCAL_KEYS.notifications, []);
-  const keptNotifs = localNotifs.filter(
-    (n) =>
-      normalizeEmail(n.tenantAdminEmail) !== cleanTarget &&
-      normalizeEmail(n.senderEmail) !== cleanTarget &&
-      normalizeEmail(n.recipientEmail) !== cleanTarget
-  );
-  if (!canSyncKpiWithFirestore(sysAdmin)) {
-    purgedSummary.deletedNotifications = localNotifs.length - keptNotifs.length;
-  }
-  safeLocalSave(LOCAL_KEYS.notifications, keptNotifs);
-
-  if (targetAdminUid) {
-    try {
-      localStorage.removeItem(`v_assistant_tasks_${targetAdminUid}`);
-      localStorage.removeItem(`v_assistant_official_docs_${targetAdminUid}`);
-      localStorage.removeItem(`v_assistant_activities_${targetAdminUid}`);
-    } catch {
-      // ignore
-    }
-  }
-
-  const finalRecord: RevokedAccountRecord = {
-    ...initialRecord,
-    purgedSummary,
-  };
-  const existingRevoked = safeLocalRead<RevokedAccountRecord[]>(LOCAL_KEYS.revokedAdmins, []);
-  safeLocalSave(LOCAL_KEYS.revokedAdmins, [
-    finalRecord,
-    ...existingRevoked.filter((r) => normalizeEmail(r.email) !== cleanTarget),
-  ]);
-
-  notifyLocalListeners('accounts');
-  notifyLocalListeners('assignments');
-  notifyLocalListeners('notifications');
-  notifyLocalListeners('revokedAdmins');
-  onProgress?.('Hoàn tất khóa/xóa vĩnh viễn và làm sạch toàn bộ dữ liệu.');
-
-  return finalRecord;
+  await setDoc(doc(db, KPI_COLLECTIONS.revokedAdmins, cleanTarget), sanitizeFirestoreData(rec));
+  return rec;
 }

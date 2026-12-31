@@ -72,7 +72,6 @@ import {
   markAllKpiNotificationsRead,
   markKpiNotificationRead,
   normalizeEmail,
-  subscribeRevokedAccount,
 } from './services/kpiService';
 
 const LazyTaskManagement = React.lazy(() =>
@@ -416,49 +415,7 @@ function MyWorkAppContent({
     };
   }, [user.id]);
 
-  // Clear local user workspace when revoked in real time (KPI role & listeners run in KpiDataProvider)
-  useEffect(() => {
-    if (!isAuthenticated || !user.email) return;
-    const cleanEmail = normalizeEmail(user.email);
-    if (isSystemAdminEmail(cleanEmail)) return;
-
-    const triggerImmediateRevoke = (rec: RevokedAccountRecord) => {
-      forceWipeLocalUserData(user.email, user.id);
-      desktopSessionActiveRef.current = false;
-      setTasks([]);
-      setDocuments([]);
-      resetKpiState();
-      setRevokedLockRecord(rec);
-      setIsAuthenticated(false);
-      setUser(GUEST_USER);
-      setHasDriveToken(false);
-      setGrantedScopes([]);
-      clearAccessToken();
-      void signOutGoogleDualMode().catch(() => {});
-    };
-
-    const unsubSelf = subscribeRevokedAccount(user, cleanEmail, triggerImmediateRevoke);
-    const tenantAdmin = normalizeEmail(kpiAccount?.tenantAdminEmail);
-    const unsubTenant =
-      kpiAccount?.role === 'user' && tenantAdmin && tenantAdmin !== cleanEmail
-        ? subscribeRevokedAccount(user, tenantAdmin, triggerImmediateRevoke)
-        : () => {};
-
-    return () => {
-      unsubSelf();
-      unsubTenant();
-    };
-  }, [
-    isAuthenticated,
-    user.id,
-    user.email,
-    kpiAccount?.role,
-    kpiAccount?.tenantAdminEmail,
-    resetKpiState,
-    setIsAuthenticated,
-    setRevokedLockRecord,
-    setUser,
-  ]);
+  // Real-time lock/active monitoring is handled directly in KpiDataContext via kpi_principals / kpi_staff.
 
   // Listen to Electron native notification click events
   useEffect(() => {
@@ -491,18 +448,31 @@ function MyWorkAppContent({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [showNotifDropdown]);
 
-  const unreadKpiNotifications = kpiNotifications.filter(
-    (n) => !n.isRead && normalizeEmail(n.recipientEmail) === normalizeEmail(user.email)
-  );
+  const isSysAdminUser = systemRole === 'system_admin';
+  const unreadKpiNotifications = isSysAdminUser
+    ? []
+    : kpiNotifications.filter(
+        (n) => !n.isRead && normalizeEmail(n.recipientEmail) === normalizeEmail(user.email)
+      );
+  const pendingRejectedPopup = isSysAdminUser
+    ? null
+    : kpiNotifications.find(
+        (n) =>
+          (n.type === 'TASK_REJECTED' || n.type === 'admin_rejected') &&
+          !n.popupDismissed &&
+          normalizeEmail(n.recipientEmail) === normalizeEmail(user.email)
+      ) || null;
   const activePopupNotification =
-    unreadKpiNotifications.find((n) => !dismissedPopupIds.has(n.id)) || null;
+    pendingRejectedPopup ||
+    unreadKpiNotifications.find((n) => !dismissedPopupIds.has(n.id) && !n.popupDismissed) ||
+    null;
 
   const handleViewPopupNotification = useCallback(
     (notif: KpiNotification) => {
       setDismissedPopupIds((prev) => new Set(prev).add(notif.id));
       void markKpiNotificationRead(user, notif.id);
       setActiveModule('kpi');
-      setFocusAssignmentId(notif.assignmentId);
+      setFocusAssignmentId(notif.taskId || notif.assignmentId);
       setShowNotifDropdown(false);
     },
     [user]
@@ -1190,8 +1160,8 @@ function MyWorkAppContent({
             )}
           </button>
 
-          {/* KPI Notification Bell (Header) */}
-          {isAuthenticated && (
+          {/* KPI Notification Bell (Header) — hidden for System Admin */}
+          {isAuthenticated && !isSysAdminUser && (
             <div ref={notifDropdownRef} className="relative shrink-0">
               <button
                 type="button"

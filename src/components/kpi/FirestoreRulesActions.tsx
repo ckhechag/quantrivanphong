@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
-import { FIRESTORE_RULES_TEXT, getFirestoreRulesConsoleUrl } from '../../constants/firestoreRules';
-import { getFirebaseDatabaseId, getFirebaseProjectId } from '../../services/firebaseService';
+import { STANDARD_FIRESTORE_RULES, getFirestoreRulesConsoleUrl } from '../../constants/firestoreRules';
+import { getFirebaseProjectId } from '../../services/firebaseService';
 import { openSafeExternalLink } from '../../services/kpiService';
 
 interface FirestoreRulesActionsProps {
@@ -15,21 +15,20 @@ export const FirestoreRulesActions: React.FC<FirestoreRulesActionsProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const projectId = getFirebaseProjectId();
-  const databaseId = getFirebaseDatabaseId();
-  const consoleUrl = getFirestoreRulesConsoleUrl(projectId, databaseId);
+  const consoleUrl = getFirestoreRulesConsoleUrl(projectId);
 
   const handleCopyRules = async () => {
     try {
-      await navigator.clipboard.writeText(FIRESTORE_RULES_TEXT);
+      await navigator.clipboard.writeText(STANDARD_FIRESTORE_RULES);
       setCopied(true);
       onNotify?.(
-        `Đã sao chép Firestore Rules chuẩn! Hãy dán vào dự án ${projectId} (${databaseId}) rồi nhấn Publish.`,
+        `Đã sao chép Firestore Rules chuẩn! Hãy dán vào dự án ${projectId || 'Firebase'} rồi nhấn Publish.`,
         'success'
       );
       window.setTimeout(() => setCopied(false), 2600);
     } catch {
       const textarea = document.createElement('textarea');
-      textarea.value = FIRESTORE_RULES_TEXT;
+      textarea.value = STANDARD_FIRESTORE_RULES;
       textarea.style.position = 'fixed';
       textarea.style.opacity = '0';
       document.body.appendChild(textarea);
@@ -58,9 +57,7 @@ export const FirestoreRulesActions: React.FC<FirestoreRulesActionsProps> = ({
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap"
       >
         <ExternalLink className="w-3.5 h-3.5" />
-        <span>
-          Mở Rules ({projectId || 'Firebase'} · {databaseId}) ↗
-        </span>
+        <span>Mở Firebase Firestore Rules ↗</span>
       </button>
     </div>
   );

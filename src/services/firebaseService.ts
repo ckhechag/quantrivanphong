@@ -351,6 +351,22 @@ export function waitForAuthReady(timeoutMs = 5000): Promise<void> {
   });
 }
 
+/**
+ * Waits for Firebase Auth (onAuthStateChanged) and confirms a real signed-in session
+ * with non-null uid and email before ANY Firestore read/write/onSnapshot executes.
+ */
+export async function ensureFirebaseAuthReady(timeoutMs = 5000): Promise<FirebaseUser | null> {
+  if (!isFirebaseEnabled || !auth) return null;
+  if (!authReadyResolved) {
+    await waitForAuthReady(timeoutMs);
+  }
+  const current = auth.currentUser;
+  if (current && current.uid && current.email) {
+    return current;
+  }
+  return null;
+}
+
 export function subscribeToAuth(
   onAuthChange: (user: User | null, hasDriveToken: boolean) => void
 ): () => void {
@@ -564,25 +580,32 @@ const tasksKey = (userId: string) => `v_assistant_tasks_${userId}`;
 const docsKey = (userId: string) => `v_assistant_official_docs_${userId}`;
 const activitiesKey = (userId: string) => `v_assistant_activities_${userId}`;
 
+function getNormalizedAuthEmail(): string {
+  return (auth.currentUser?.email || '').trim().toLowerCase();
+}
+
+function isSystemAdminAuth(): boolean {
+  return getNormalizedAuthEmail() === 'ckhechag@gmail.com';
+}
+
 // ==================== TASKS ====================
 
 export async function loadTasks(userId: string): Promise<Task[]> {
   const localData = safeLocalRead<Task[]>(tasksKey(userId), []);
-  if (!canUseFirestore(userId)) {
+  const fbUser = await ensureFirebaseAuthReady();
+  if (!fbUser || !canUseFirestore(userId)) {
     return sortTasksByStatusAndDate(localData);
   }
   try {
-    const q = query(
-      collection(db, 'tasks'),
-      where('userId', '==', userId),
-      limit(200)
-    );
+    const colRef = collection(db, 'tasks');
+    const q = isSystemAdminAuth()
+      ? query(colRef, where('userId', '==', fbUser.uid), limit(200))
+      : query(colRef, where('userId', '==', fbUser.uid), limit(200));
     const snap = await getDocs(q);
     const remote: Task[] = [];
     snap.forEach((docSnap) => {
       remote.push(docSnap.data() as Task);
     });
-    // Merge local-only attachments (e.g., DataURL fallback stripped from Firestore) if matching ID
     const localMap = new Map(localData.map((t) => [t.id, t]));
     const merged = remote.map((r) => {
       const localMatch = localMap.get(r.id);
@@ -618,10 +641,12 @@ function stripLargeDataUrlsFromTask(task: Task): Task {
 }
 
 export async function saveTask(userId: string, task: Task, isNew = true): Promise<Task> {
-  const email = (task.userEmail || auth.currentUser?.email || '').trim().toLowerCase();
+  const authEmail = getNormalizedAuthEmail();
+  const email = (authEmail || task.userEmail || '').trim().toLowerCase();
+  const effectiveUid = auth.currentUser?.uid || userId;
   const cleanTask: Task = {
     ...task,
-    userId,
+    userId: effectiveUid,
     ...(email ? { userEmail: email } : {}),
     title: task.title.trim().slice(0, 512),
     shortDescription: task.shortDescription?.slice(0, 2048),
@@ -631,26 +656,24 @@ export async function saveTask(userId: string, task: Task, isNew = true): Promis
     createdAt: task.createdAt || Date.now(),
   };
 
-  // Always save full record (including local DataURLs) to localStorage cache
   const existingLocal = safeLocalRead<Task[]>(tasksKey(userId), []);
   const nextLocal = [cleanTask, ...existingLocal.filter((t) => t.id !== cleanTask.id)];
   safeLocalSave(tasksKey(userId), nextLocal);
 
-  if (canUseFirestore(userId)) {
+  if (canUseFirestore(userId) && authEmail) {
     const fsPayload = sanitizeFirestoreData(stripLargeDataUrlsFromTask(cleanTask));
     const path = `tasks/${cleanTask.id}`;
+    const docRef = doc(db, 'tasks', cleanTask.id);
     try {
       if (isNew) {
-        await setDoc(doc(db, 'tasks', cleanTask.id), fsPayload);
+        await setDoc(docRef, fsPayload);
       } else {
-        const { id: _id, userId: _uid, createdAt: _c, ...updateFields } = fsPayload;
-        await updateDoc(doc(db, 'tasks', cleanTask.id), updateFields);
+        await updateDoc(docRef, fsPayload);
       }
     } catch (err) {
-      // Fallback safely: if doc didn't exist on update, try setDoc
       if (!isNew) {
         try {
-          await setDoc(doc(db, 'tasks', cleanTask.id), fsPayload);
+          await setDoc(docRef, fsPayload, { merge: true });
           return cleanTask;
         } catch (innerErr) {
           handleFirestoreError(innerErr, OperationType.WRITE, path);
@@ -668,7 +691,7 @@ export async function deleteTaskRecord(userId: string, taskId: string): Promise<
     tasksKey(userId),
     existingLocal.filter((t) => t.id !== taskId)
   );
-  if (canUseFirestore(userId)) {
+  if (canUseFirestore(userId) && getNormalizedAuthEmail()) {
     try {
       await deleteDoc(doc(db, 'tasks', taskId));
     } catch (err) {
@@ -681,13 +704,14 @@ export async function deleteTaskRecord(userId: string, taskId: string): Promise<
 
 export async function loadOfficialDocuments(userId: string): Promise<OfficialDocument[]> {
   const localData = safeLocalRead<OfficialDocument[]>(docsKey(userId), []);
-  if (!canUseFirestore(userId)) {
+  const fbUser = await ensureFirebaseAuthReady();
+  if (!fbUser || !canUseFirestore(userId)) {
     return sortOfficialDocuments(localData);
   }
   try {
     const q = query(
       collection(db, 'official_documents'),
-      where('userId', '==', userId),
+      where('userId', '==', fbUser.uid),
       limit(300)
     );
     const snap = await getDocs(q);
@@ -733,10 +757,12 @@ export async function saveOfficialDocument(
   userId: string,
   docItem: OfficialDocument
 ): Promise<OfficialDocument> {
-  const email = (docItem.userEmail || auth.currentUser?.email || '').trim().toLowerCase();
+  const authEmail = getNormalizedAuthEmail();
+  const email = (authEmail || docItem.userEmail || '').trim().toLowerCase();
+  const effectiveUid = auth.currentUser?.uid || userId;
   const cleanDoc: OfficialDocument = {
     ...docItem,
-    userId,
+    userId: effectiveUid,
     ...(email ? { userEmail: email } : {}),
     docNumber: docItem.docNumber.trim().slice(0, 256),
     summary: docItem.summary.trim().slice(0, 4096),
@@ -751,10 +777,10 @@ export async function saveOfficialDocument(
     ...existingLocal.filter((d) => d.id !== cleanDoc.id),
   ]);
 
-  if (canUseFirestore(userId)) {
+  if (canUseFirestore(userId) && authEmail) {
     const fsPayload = sanitizeFirestoreData(stripLargeDataUrlsFromDoc(cleanDoc));
     try {
-      await setDoc(doc(db, 'official_documents', cleanDoc.id), fsPayload);
+      await setDoc(doc(db, 'official_documents', cleanDoc.id), fsPayload, { merge: true });
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `official_documents/${cleanDoc.id}`);
     }
@@ -771,7 +797,7 @@ export async function deleteOfficialDocumentRecord(
     docsKey(userId),
     existingLocal.filter((d) => d.id !== docId)
   );
-  if (canUseFirestore(userId)) {
+  if (canUseFirestore(userId) && getNormalizedAuthEmail()) {
     try {
       await deleteDoc(doc(db, 'official_documents', docId));
     } catch (err) {
@@ -788,11 +814,12 @@ export async function logUserActivity(
   module: UserActivity['module'],
   details?: string
 ): Promise<void> {
-  const userId = user.id || 'guest';
+  const userId = auth.currentUser?.uid || user.id || 'guest';
+  const authEmail = getNormalizedAuthEmail();
   const entry: UserActivity = {
     id: generateId('act'),
     userId,
-    userEmail: user.email || '',
+    userEmail: authEmail || (user.email || '').trim().toLowerCase(),
     userName: user.name || '',
     action: action.slice(0, 256),
     module,
@@ -805,11 +832,10 @@ export async function logUserActivity(
   const nextLocal = [entry, ...existingLocal].slice(0, 200);
   safeLocalSave(activitiesKey(userId), nextLocal);
 
-  if (canUseFirestore(userId)) {
+  if (canUseFirestore(user.id) && authEmail) {
     try {
       await setDoc(doc(db, 'user_activities', entry.id), sanitizeFirestoreData(entry));
     } catch (err) {
-      // Activity logging must never break primary user flows
       console.warn('Không thể ghi nhật ký hoạt động lên Firestore:', err);
     }
   }

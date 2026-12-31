@@ -48,7 +48,6 @@ import {
   safeFormatDate,
 } from '../../utils/dateUtils';
 import { FileIcon } from '../FileIcon';
-import { FirestoreRulesActions } from './FirestoreRulesActions';
 
 const MAX_LOCAL_DATAURL_BYTES = 450 * 1024; // 450 KB raw file -> synced inline on Firestore (< 900 KB doc total)
 
@@ -1431,7 +1430,6 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
   const [fullName, setFullName] = useState(editingAccount?.fullName || '');
   const [position, setPosition] = useState(editingAccount?.position || '');
   const [department, setDepartment] = useState(editingAccount?.department || '');
-  const [role, setRole] = useState<KpiRole>(editingAccount?.role || 'user');
   const [isActive, setIsActive] = useState<boolean>(editingAccount?.isActive ?? true);
   const [error, setError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
@@ -1456,7 +1454,7 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
           fullName: fullName.trim(),
           position: position.trim() || undefined,
           department: department.trim() || undefined,
-          role,
+          role: 'user',
           isActive,
         },
         !editingAccount
@@ -1491,14 +1489,9 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           {error && (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 space-y-2">
-              <div className="flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{error}</span>
-              </div>
-              {(error.includes('permission-denied') || error.includes('Firestore Rules')) && (
-                <FirestoreRulesActions compact />
-              )}
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-medium text-red-800 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
             </div>
           )}
 
@@ -1555,19 +1548,8 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1.5">Vai trò</label>
-              <select
-                value={role}
-                onChange={(e) => setRole(e.target.value as KpiRole)}
-                className="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-white text-sm text-slate-900"
-              >
-                <option value="user">Người dùng (Cán bộ / GV)</option>
-                <option value="admin">Quản trị viên (Hiệu trưởng)</option>
-              </select>
-            </div>
-            <label className="flex items-center gap-2.5 pt-5 cursor-pointer">
+          <div className="flex items-center justify-between pt-1">
+            <label className="flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={isActive}
@@ -1576,6 +1558,9 @@ export const AccountFormModal: React.FC<AccountFormModalProps> = ({
               />
               <span className="text-sm font-semibold text-slate-800">Cho phép truy cập KPI</span>
             </label>
+            <span className="text-xs font-medium text-slate-500">
+              Vai trò: <strong className="text-slate-700">Cán bộ / Giáo viên</strong>
+            </span>
           </div>
 
           <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">

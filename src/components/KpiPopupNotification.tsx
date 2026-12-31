@@ -9,6 +9,7 @@ import {
   Calendar,
   Flag,
   ArrowRight,
+  Clock,
   X,
 } from 'lucide-react';
 import { KpiNotification } from '../types/kpi';
@@ -28,26 +29,29 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
   onViewNow,
   onDismiss,
 }) => {
-  const isNewAssignment = notification.type === 'new_assignment';
-  const isRejected = notification.type === 'admin_rejected';
-  const isApproved = notification.type === 'admin_approved';
-  const isSubmitted = notification.type === 'user_submitted';
+  const t = notification.type;
+  const isRejected = t === 'TASK_REJECTED' || t === 'admin_rejected';
+  const isApproved = t === 'TASK_APPROVED' || t === 'admin_approved';
+  const isSubmitted = t === 'REPORT_SUBMITTED' || t === 'user_submitted';
+  const isNewAssignment = t === 'TASK_ASSIGNED' || t === 'new_assignment';
 
-  const headerConfig = isNewAssignment
+  const headerConfig = isRejected
+    ? {
+        eyebrow: 'BÁO CÁO CÔNG VIỆC BỊ TỪ CHỐI',
+        accentBg: 'bg-red-700',
+        surfaceBorder: 'border-red-300',
+        icon: XCircle,
+        ctaLabel: 'Xem công việc & Nộp lại báo cáo',
+        dismissLabel: 'Đã hiểu',
+      }
+    : isNewAssignment
     ? {
         eyebrow: 'CÔNG VIỆC MỚI TỪ HIỆU TRƯỞNG',
         accentBg: 'bg-[#C1272D]',
         surfaceBorder: 'border-red-200',
         icon: ClipboardList,
         ctaLabel: 'Xem chi tiết & Tiếp nhận ngay',
-      }
-    : isRejected
-    ? {
-        eyebrow: 'YÊU CẦU ĐIỀU CHỈNH & LÀM LẠI',
-        accentBg: 'bg-red-700',
-        surfaceBorder: 'border-red-300',
-        icon: XCircle,
-        ctaLabel: 'Xem lý do & Nộp lại',
+        dismissLabel: 'Đã hiểu (Xem sau)',
       }
     : isApproved
     ? {
@@ -56,6 +60,7 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
         surfaceBorder: 'border-emerald-200',
         icon: CheckCircle2,
         ctaLabel: 'Xem điểm KPI & Nhận xét',
+        dismissLabel: 'Đã hiểu',
       }
     : isSubmitted
     ? {
@@ -64,6 +69,7 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
         surfaceBorder: 'border-indigo-200',
         icon: Send,
         ctaLabel: 'Mở kiểm tra & Phê duyệt',
+        dismissLabel: 'Xem sau',
       }
     : {
         eyebrow: 'CẬP NHẬT TIẾN ĐỘ CÔNG VIỆC',
@@ -71,14 +77,17 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
         surfaceBorder: 'border-slate-200',
         icon: CheckCircle2,
         ctaLabel: 'Xem chi tiết công việc',
+        dismissLabel: 'Đã hiểu',
       };
 
   const Icon = headerConfig.icon;
   const priorityLabel = notification.priority ? PRIORITY_LABELS[notification.priority] : undefined;
+  const title = notification.taskTitle || notification.assignmentTitle;
+  const reasonText = notification.reason || notification.rejectionReason || '';
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/45 backdrop-blur-[2px]"
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="kpi-popup-title"
@@ -90,19 +99,19 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
         transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
         className={`w-full max-w-lg bg-white rounded-2xl border ${headerConfig.surfaceBorder} shadow-2xl overflow-hidden`}
       >
-        {/* Colored Header Strip */}
+        {/* Header Strip */}
         <div className={`${headerConfig.accentBg} px-6 py-4 text-white flex items-start justify-between gap-3`}>
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
               <Icon className="w-5 h-5 text-white" />
             </div>
             <div className="min-w-0">
-              <p className="text-[11px] font-bold tracking-wider text-white/90">
+              <p className="text-xs font-extrabold tracking-wide text-white">
                 {headerConfig.eyebrow}
               </p>
-              <p className="text-xs text-white/80 truncate mt-0.5">
-                Từ: {notification.senderName}
-                {pendingCount > 1 ? ` · Còn ${pendingCount} thông báo chưa đọc` : ''}
+              <p className="text-xs text-white/85 truncate mt-0.5">
+                {notification.senderName} ({notification.senderEmail})
+                {pendingCount > 1 ? ` · Còn ${pendingCount} thông báo` : ''}
               </p>
             </div>
           </div>
@@ -123,15 +132,21 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
               id="kpi-popup-title"
               className="text-lg font-bold text-slate-900 leading-snug"
             >
-              {notification.assignmentTitle}
+              {title}
             </h2>
-            <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
-              {notification.message}
+            {!isRejected && (
+              <p className="text-sm text-slate-600 mt-1.5 leading-relaxed">
+                {notification.message}
+              </p>
+            )}
+            <p className="inline-flex items-center gap-1.5 text-xs text-slate-500 mt-2 tabular-nums">
+              <Clock className="w-3.5 h-3.5 text-slate-400" />
+              Thời điểm: {new Date(notification.createdAt).toLocaleString('vi-VN')}
             </p>
           </div>
 
-          {/* Unboxed Clean Metadata Row */}
-          {(priorityLabel || notification.dueDate || (notification.attachmentCount ?? 0) > 0) && (
+          {/* Metadata Row */}
+          {!isRejected && (priorityLabel || notification.dueDate || (notification.attachmentCount ?? 0) > 0) && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3 border-y border-slate-100 text-xs text-slate-600">
               {priorityLabel && (
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
@@ -155,13 +170,13 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
           )}
 
           {/* Rejection Reason Callout */}
-          {isRejected && notification.rejectionReason && (
-            <div className="p-4 rounded-xl bg-red-50 border border-red-200">
-              <p className="text-xs font-bold text-red-900 mb-1">
-                Lý do từ chối của Hiệu trưởng:
+          {isRejected && (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-1.5">
+              <p className="text-xs font-bold text-red-900">
+                Lý do từ chối từ Hiệu trưởng:
               </p>
-              <p className="text-sm text-red-800 leading-relaxed whitespace-pre-wrap">
-                {notification.rejectionReason}
+              <p className="text-sm font-medium text-red-900 leading-relaxed whitespace-pre-wrap">
+                {reasonText || 'Vui lòng kiểm tra lại nội dung và nộp lại báo cáo.'}
               </p>
             </div>
           )}
@@ -185,7 +200,7 @@ export const KpiPopupNotification: React.FC<KpiPopupNotificationProps> = ({
               onClick={() => onDismiss(notification)}
               className="px-4 py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-sm font-semibold text-slate-700 transition-colors whitespace-nowrap"
             >
-              Đã hiểu (Xem sau)
+              {headerConfig.dismissLabel}
             </button>
             <button
               type="button"
